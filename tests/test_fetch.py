@@ -2,6 +2,7 @@
 
 import hashlib
 import random
+import ssl
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -89,6 +90,26 @@ def test_cut_connections_continue(site, tmp_path):
     site.cut = 12
     get(site, tmp_path / "p")
     assert (tmp_path / "p").read_bytes() == BODY
+
+
+def test_network_error_while_reading_continues(site, tmp_path, monkeypatch):
+    real, left = fetch._open, [ssl.SSLError("bad record mac"), OSError("network name is no longer available")]
+
+    def opened(*args, **kwargs):
+        r = real(*args, **kwargs)
+        read = r.read1
+
+        def read1(n=-1):
+            if left:
+                raise left.pop()
+            return read(n)
+
+        r.read1 = read1
+        return r
+
+    monkeypatch.setattr(fetch, "_open", opened)
+    get(site, tmp_path / "p")
+    assert (tmp_path / "p").read_bytes() == BODY and not left
 
 
 def test_server_without_ranges(site, tmp_path):

@@ -151,7 +151,11 @@ class Gemma:
         """Kapalıysa açar ve bir deneme çevirisi yaptırır; aynı anda gelenler aynı süreci kullanır."""
         with self._starting:
             process = self._process
-            return process if process and process.poll() is None else self._open()
+            if process and process.poll() is None:
+                return process
+            if process:  # çöktü ama soran istek bunu daha bildirmedi
+                self._failed(process, ModelError(_FAILED))
+            return self._open()
 
     def _open(self) -> subprocess.Popen:
         """Ekran kartı sürücüsü sorun çıkarırsa yalnız işlemciyle açar."""

@@ -90,6 +90,18 @@ def test_card_trouble_restarts_on_processor(make, how):
     assert len(runs) == 2 and "--device" not in runs[0] and runs[1][-2:] == ["--device", "none"]
 
 
+def test_crash_noticed_by_another_request_also_leaves_the_card(make):
+    g = make()
+    process = g._start()
+    process.kill()
+    process.wait()
+    assert g.translate(["Bye now"]) == ["<Bye now>"]
+    g._failed(process, OSError())  # çöken isteğin geç gelen bildirimi yenisini kapatmaz
+    assert g.translate(["See you"]) == ["<See you>"]
+    runs = [r["args"] for r in make.runs()]
+    assert len(runs) == 2 and runs[1][-2:] == ["--device", "none"]
+
+
 def together(g, texts):
     with ThreadPoolExecutor(4) as pool:
         return [t for out in pool.map(lambda t: g.translate([t]), texts) for t in out]

@@ -7,6 +7,7 @@ açılır, eski uygulama kapanınca dosyaları değiştirir ve yeni uygulamayı 
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -18,8 +19,9 @@ import time
 import urllib.error
 import urllib.request
 import zipfile
-from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import zlib
+from collections.abc import Callable, Iterable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -134,16 +136,28 @@ def _changed_only(release: Release, exe: Path, folder: Path, progress: Callable[
     assert release.files
     url, sha = release.files
     partial = folder.with_name("parca.zip")
-    try:
+    pool, stop = ThreadPoolExecutor(LANES), threading.Event()
+
+    def finished(jobs: Iterable[Future]) -> set[Future]:
+        """Biten işler; takılan bağlantı vazgeçmeyi bekletmez."""
+        while not (done := wait(jobs, 0.2, FIRST_COMPLETED).done):
+            if cancel.is_set():
+                raise Stopped
+        return done
+
+    def read_list() -> bytes:
         with _open(url) as r:
-            raw = r.read()
+            return r.read()
+
+    try:
+        raw = finished([pool.submit(read_list)]).pop().result()
         if hashlib.sha256(raw).hexdigest() != sha:
             return False
         wanted: dict[str, str] = json.loads(raw)
         tail = max(0, release.size - _TAIL)
         with partial.open("wb") as f:  # ZIP'in yalnız gereken yerleri dolar, arası boş kalır
             f.seek(tail)
-            f.write(span(release.url, tail, release.size, cancel))
+            f.write(finished([pool.submit(span, release.url, tail, release.size, stop)]).pop().result())
         with zipfile.ZipFile(partial) as z:
             entries = {i.filename: i for i in z.infolist() if not i.is_dir()}
             if entries.keys() != {f"TrCraft/{name}" for name in wanted}:
@@ -168,6 +182,8 @@ def _changed_only(release: Release, exe: Path, folder: Path, progress: Callable[
 
         def count(n: int) -> None:
             nonlocal got
+            if stop.is_set():
+                return
             got += n
             progress(min(got / max(total, 1), 1.0))
 
@@ -177,27 +193,24 @@ def _changed_only(release: Release, exe: Path, folder: Path, progress: Callable[
                 pieces[-1][1] = end
             else:
                 pieces.append([start, end])
-        pool = ThreadPoolExecutor(LANES)
-        try:
-            jobs = {pool.submit(span, release.url, a, b, cancel, count): a for a, b in pieces}
-            with partial.open("r+b") as f:
-                while jobs:
-                    done, _ = wait(jobs, 0.2, FIRST_COMPLETED)
+        jobs = {pool.submit(span, release.url, a, b, stop, count): a for a, b in pieces}
+        with partial.open("r+b") as f:
+            while jobs:
+                for job in finished(jobs):
                     if cancel.is_set():
                         raise Stopped
-                    for job in done:
-                        f.seek(jobs.pop(job))
-                        f.write(job.result())
-        finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+                    f.seek(jobs.pop(job))
+                    f.write(job.result())
         with zipfile.ZipFile(partial) as z:
             z.extractall(folder.parent, missing)
         return all(sha_of(folder / name) == digest for name, digest in wanted.items())
     except Stopped:
         raise
-    except (NoRange, Offline, OSError, ValueError, KeyError, zipfile.BadZipFile):
+    except (NoRange, Offline, OSError, ValueError, KeyError, zipfile.BadZipFile, zlib.error, http.client.HTTPException):
         return False
     finally:
+        stop.set()
+        pool.shutdown(wait=False, cancel_futures=True)
         _remove(partial)
 
 

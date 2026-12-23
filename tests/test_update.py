@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import zipfile
 from functools import partial
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -152,6 +153,10 @@ class Ranged(BaseHTTPRequestHandler):
             self.send_header("Content-Range", f"bytes {a}-{b - 1}/{len(body)}")
         self.send_header("Content-Length", str(b - a))
         self.end_headers()
+        if self.path[1:] == self.server.cut:  # yanıt yarıda kopar
+            b = (a + b) // 2
+        elif self.path[1:] == self.server.stuck:  # bağlantı açık ama veri gelmiyor
+            self.server.free.wait(20)
         self.wfile.write(body[a:b])
 
     def log_message(self, *_a):
@@ -176,6 +181,8 @@ def delta(tmp_path, monkeypatch):
     subprocess.run([sys.executable, Path(__file__).parents[1] / "tools" / "liste.py", new, listing], check=True)
     http = ThreadingHTTPServer(("127.0.0.1", 0), Ranged)
     http.files, http.sent = {"TrCraft.zip": pack.read_bytes(), "TrCraft.json": listing.read_bytes()}, []
+    http.cut = http.stuck = None
+    http.free, http.daemon_threads = threading.Event(), True
     threading.Thread(target=http.serve_forever, daemon=True).start()
     base = f"http://127.0.0.1:{http.server_port}"
     http.release = lambda: update.Release(
@@ -185,6 +192,7 @@ def delta(tmp_path, monkeypatch):
     http.new, http.app = new, app
     monkeypatch.setattr(update, "installed_exe", lambda: app / "Benim.exe")
     yield http
+    http.free.set()
     http.shutdown()
     http.server_close()
 
@@ -201,11 +209,13 @@ def test_only_changed_files_are_downloaded(delta, tmp_path):
     assert [p.name for p in (tmp_path / "g").iterdir()] == ["TrCraft"]
 
 
-@pytest.mark.parametrize("problem", ["liste", "eksik", "zip"])
+@pytest.mark.parametrize("problem", ["liste", "kopuk", "eksik", "zip"])
 def test_falls_back_to_whole_package(delta, tmp_path, problem):
     release = delta.release()
     if problem == "liste":
         delta.files["TrCraft.json"] = b"{}"
+    elif problem == "kopuk":
+        delta.cut = "TrCraft.json"
     elif problem == "eksik":
         raw = json.dumps({"TrCraft.exe": "0" * 64}).encode()
         delta.files["TrCraft.json"] = raw
@@ -218,3 +228,13 @@ def test_falls_back_to_whole_package(delta, tmp_path, problem):
     exe = update.download(release, tmp_path / "g", lambda f: None, threading.Event())
     assert tree(exe.parent) == tree(delta.new)
     assert sum(n for name, n in delta.sent if name == "TrCraft.zip") >= release.size
+
+
+@pytest.mark.parametrize("name", ["TrCraft.json", "TrCraft.zip"])
+def test_cancel_does_not_wait_for_a_stuck_server(delta, tmp_path, name):
+    delta.stuck, cancel = name, threading.Event()
+    threading.Timer(0.3, cancel.set).start()
+    began = time.monotonic()
+    with pytest.raises(update.Stopped):
+        update.download(delta.release(), tmp_path / "g", lambda f: None, cancel)
+    assert time.monotonic() - began < 3

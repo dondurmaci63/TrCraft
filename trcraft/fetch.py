@@ -103,7 +103,7 @@ def span(url: str, start: int, end: int, stop: threading.Event, got: Callable[[i
             if e.code < 500 and e.code not in (408, 429):
                 raise NoRange from e
             error = e
-        except _NET as e:
+        except (OSError, http.client.HTTPException) as e:  # burada diske yazılmaz: hepsi ağ hatası
             error = e
         if start + len(data) == end:
             return data
