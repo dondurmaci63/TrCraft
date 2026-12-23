@@ -53,7 +53,19 @@ def install(exe: Path) -> None:
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--check"]:
-        check(*sys.argv[2:])
+        # Penceresiz .exe hatayı ancak bir kutuda gösterir; derleme sunucusu okuyabilsin diye dosyaya yazılır.
+        import faulthandler
+        import traceback
+
+        with open("denetim.txt", "w", encoding="utf-8") as report:
+            faulthandler.dump_traceback_later(100, file=report)  # takılırsa nerede takıldığı görünsün
+            try:
+                check(*sys.argv[2:])
+            except Exception:
+                traceback.print_exc(file=report)
+                sys.exit(1)
+            finally:
+                faulthandler.cancel_dump_traceback_later()
     elif len(sys.argv) == 3 and sys.argv[1] == "--install":
         install(Path(sys.argv[2]))
     else:
