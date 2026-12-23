@@ -15,7 +15,7 @@ from tkinter import filedialog, messagebox
 
 import customtkinter as ctk
 
-from . import __version__, engine, scan
+from . import __version__, engine, scan, update
 from .backup import Backup, BackupError
 from .translate import Cancelled, TranslateError, Translator
 
@@ -56,7 +56,7 @@ class Settings:
 
 
 def friendly(error: BaseException) -> str:
-    if isinstance(error, (TranslateError, BackupError)):
+    if isinstance(error, (TranslateError, BackupError, update.UpdateError)):
         return str(error)
     if isinstance(error, PermissionError):
         return "Windows dosyaya yazmama izin vermedi. Oyunu kapatıp tekrar dene. Yine olmazsa TrCraft'ı yönetici olarak çalıştır."
@@ -66,7 +66,7 @@ def friendly(error: BaseException) -> str:
 
 
 class App(ctk.CTk):
-    def __init__(self, data: Path | None = None, games: list[scan.Game] | None = None):
+    def __init__(self, data: Path | None = None, games: list[scan.Game] | None = None, note: str = ""):
         super().__init__(fg_color=BG)
         self.data = data or data_dir()
         self.settings = Settings.load(self.data / "ayarlar.json")
@@ -98,6 +98,7 @@ class App(ctk.CTk):
         self.games = [*installed, *(g for g in own if str(g.path).lower() not in known)]
         self._list_games()
         self._welcome()
+        self._after_update(note)
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.after(50, self._pump)
 
@@ -121,8 +122,11 @@ class App(ctk.CTk):
         quiet = {"fg_color": "transparent", "hover_color": HOVER, "text_color": DIM, "anchor": "w", "height": 36, "font": (FONT, 13)}
         ctk.CTkButton(side, text="+  Oyun klasörü ekle", command=self._add_folder, **quiet).grid(row=3, column=0, sticky="ew", padx=12)
         ctk.CTkButton(side, text="Ayarlar", command=self._open_settings, **quiet).grid(
-            row=4, column=0, sticky="ew", padx=12, pady=(0, 14)
+            row=5, column=0, sticky="ew", padx=12, pady=(0, 14)
         )
+        self.update_button = ctk.CTkButton(side, text="Güncelle", command=self._update, **quiet)
+        if update.installed_exe():
+            self.update_button.grid(row=4, column=0, sticky="ew", padx=12)
 
     def _build_main(self) -> None:
         m = self.main
@@ -433,6 +437,87 @@ class App(ctk.CTk):
 
         self._run(work, lambda msg: self._finished(msg, YELLOW))
 
+    # --- TrCraft'ın kendi güncellemesi ---
+
+    def _after_update(self, note: str) -> None:
+        """Açılışta: az önceki güncellemenin sonucunu söyler, yoksa sessizce yeni sürüm arar."""
+        exe = update.installed_exe()
+        if not exe:
+            return
+        if note in (update.UPDATED, update.FAILED):
+            threading.Thread(target=update.clean, args=(exe, self.data / "guncelleme"), daemon=True).start()
+        if note == update.UPDATED:
+            self.status.configure(text=f"TrCraft {__version__} sürümüne güncellendi. Soldan oyununu seç.", text_color=GREEN)
+            return
+        if note == update.FAILED:
+            text = "Güncelleme kurulamadı, eski sürümle devam ediyorsun. Açık başka TrCraft penceresi varsa kapatıp tekrar dene."
+            self.status.configure(text=text, text_color=YELLOW)
+
+        def look() -> None:
+            try:
+                new = update.newer()
+            except Exception:  # sormadan bakıyoruz, internet yoksa rahatsız etme
+                return
+            if new:
+                self._events.put(lambda: self._offer(new.version))
+
+        threading.Thread(target=look, daemon=True).start()
+
+    def _offer(self, version: str) -> None:
+        self.update_button.configure(
+            text=f"Güncelle ({version})", fg_color=RED, hover_color=RED_HOVER, text_color=TEXT, anchor="center"
+        )
+
+    def _update(self) -> None:
+        exe = update.installed_exe()
+        if self.busy or not exe:
+            return
+        self.busy = True
+        self.cancel.set()  # süren tarama varsa bırak
+        cancel = self.cancel = threading.Event()
+        self.name.configure(text="TrCraft güncellemesi")
+
+        def stop() -> None:
+            cancel.set()
+            self.primary.configure(state="disabled", text="Durduruluyor…")
+
+        self._show("Yeni sürüm aranıyor…", primary=("Vazgeç", stop), bar=0)
+
+        def progress(f: float) -> None:
+            def draw() -> None:
+                if self.busy:
+                    self.bar.set(f)
+                    self.status.configure(text=f"Yeni sürüm indiriliyor…  %{int(f * 100)}")
+
+            self._events.put(draw)
+
+        def back() -> None:
+            if self.game:
+                self.select(self.game)
+            else:
+                self._welcome()
+
+        def finished(text: str, color: str) -> None:
+            self.busy = False
+            self._show(text, color, ("Tamam", back))
+
+        def leave() -> None:
+            self.busy, self.closing = False, True
+
+        def work() -> Callable[[], None]:
+            new = update.newer()
+            if not new:
+                return lambda: finished(f"En yeni sürümü kullanıyorsun ({__version__}).", GREEN)
+            update.check_writable(exe.parent)
+            try:
+                staged = update.download(new, self.data / "guncelleme", progress, cancel)
+            except update.Stopped:
+                return lambda: finished("Güncellemeden vazgeçtin, hiçbir şey değişmedi.", DIM)
+            update.start(staged, "--install", str(exe), folder=exe.parent)
+            return leave
+
+        self._run(work, lambda msg: finished(msg, YELLOW))
+
     # --- ayarlar ---
 
     def _open_settings(self) -> None:
@@ -475,7 +560,7 @@ class App(ctk.CTk):
         self.closing = True
 
 
-def main() -> None:
+def main(note: str = "") -> None:
     ctk.set_appearance_mode("dark")
-    App().mainloop()
+    App(note=note).mainloop()
     os._exit(0)  # bütün yazma işleri bitti; yanıt bekleyen bir çeviri isteği kapanışı geciktirmesin

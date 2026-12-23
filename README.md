@@ -5,9 +5,10 @@ yedekler, çevirir ve oyuna ekler. **Orijinale Döndür** düğmesi her şeyi es
 
 ## Kullanım
 
-1. İndirdiğin ZIP'i bir klasöre çıkar (**Tümünü ayıkla**) ve içindeki `TrCraft.exe` dosyasını aç; yanındaki `_internal` klasörü onunla kalmalı. Steam, Epic ve GOG oyunların solda listelenir; listede olmayan için **Oyun klasörü ekle**.
+1. [TrCraft.zip](https://github.com/dondurmaci63/TrCraft/releases/latest/download/TrCraft.zip) dosyasını indir, bir klasöre çıkar (**Tümünü ayıkla**) ve içindeki `TrCraft.exe` dosyasını aç; yanındaki `_internal` klasörü onunla kalmalı. Steam, Epic ve GOG oyunların solda listelenir; listede olmayan için **Oyun klasörü ekle**.
 2. Daha iyi çeviri için **Ayarlar**'a DeepL API anahtarını gir. Boş bırakırsan Google Çeviri kullanılır.
 3. Oyunu seç, **Türkçe Yap**'a bas. Oyunun dili İngilizce kalmalı, Türkçe onun yerine geçer.
+4. Yeni sürüm çıkınca soldaki **Güncelle** düğmesi kırmızı olur; bas, gerisini TrCraft yapar.
 
 Yedekler ve ayarlar `%LOCALAPPDATA%\TrCraft` klasöründedir. Oyun metinleri çeviri için seçilen servise gönderilir.
 
@@ -32,4 +33,5 @@ python -m trcraft
 python -m pytest
 ```
 
-Her gönderimde GitHub Actions testleri Windows'ta çalıştırır ve `TrCraft` paketini üretir.
+Her gönderimde GitHub Actions testleri Windows'ta çalıştırır ve `TrCraft` paketini üretir. `trcraft/__init__.py` içindeki
+sürüm numarası artmışsa paketi Releases'te yayınlar.

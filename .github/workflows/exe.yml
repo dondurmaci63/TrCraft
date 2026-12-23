@@ -42,6 +42,10 @@ jobs:
           $title = (Get-Process TrCraft | Where-Object MainWindowTitle).MainWindowTitle
           Stop-Process -Name TrCraft -Force
           if ($title -ne "TrCraft") { throw "Pencere açılmadı: '$title'" }
+      - name: Güncelleme denemesi
+        run: |
+          python -c "import shutil; shutil.make_archive('TrCraft', 'zip', 'dist', 'TrCraft')"
+          python tests/windows_update.py dist/TrCraft TrCraft.zip
       - uses: actions/upload-artifact@v7
         with:
           name: TrCraft
@@ -53,3 +57,31 @@ jobs:
           name: ekran
           path: ekran.png
           if-no-files-found: ignore
+      - uses: actions/upload-artifact@v7
+        with:
+          name: yayin
+          path: TrCraft.zip
+          retention-days: 7
+          if-no-files-found: error
+
+  # trcraft/__init__.py içindeki sürüm numarası artınca yeni sürüm herkese açık yayınlanır; uygulamadaki Güncelle onu bulur
+  yayin:
+    needs: exe
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: yayin
+      - run: |
+          tag="v$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' trcraft/__init__.py)"
+          [ "$tag" != v ]
+          if gh api "repos/$GH_REPO/releases/tags/$tag" --silent 2>/dev/null; then echo "$tag zaten yayında"; exit 0; fi
+          gh release create "$tag" TrCraft.zip --target "$GITHUB_SHA" --title "TrCraft ${tag#v}" \
+            --notes "TrCraft.zip dosyasını indir, **Tümünü ayıkla** ile çıkar ve içindeki TrCraft.exe'yi aç. TrCraft zaten yüklüyse uygulamadaki **Güncelle** düğmesine basman yeter."
