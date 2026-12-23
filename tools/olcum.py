@@ -110,7 +110,7 @@ def kiyas(boy):
     local.memory = lambda: 64
     local.download(folder, lambda f: None, threading.Event())
     words = [t for t in TEXTS if "{" not in t and not t.isupper()]
-    long = [" ".join(words[k:] + words[:k])[:n] for k, n in ((0, 900), (3, 1500), (9, 1500), (15, 1500))]
+    long = [" ".join(words[k:] + words[:k])[:n] for k, n in ((0, 900), (3, 1500), (6, 1500), (9, 1500), (12, 1500), (15, 1500), (18, 1500))]
     real = gemma.Gemma._request
 
     def free(self, method, path, body=None, timeout=5):
@@ -118,8 +118,8 @@ def kiyas(boy):
             body.pop("grammar")
         return real(self, method, path, body, timeout)
 
-    for tur in range(2):
-        for label, piece, request in (("tek", 10**9, real), ("200", 200, real), ("400", 400, real), ("200 kuralsız", 200, free)):
+    for tur in range(1):
+        for label, piece, request in (("80", 80, real), ("200", 200, real)):
             gemma._PIECE, gemma.Gemma._request = piece, request
             db = Path(f"{label}{tur}.db").absolute()
             t = translate.Translator(db, "local", model=folder)
@@ -128,9 +128,14 @@ def kiyas(boy):
             out = t.translate(long)
             say(f"{label}: {time.monotonic() - start:.1f} sn", [(len(a), len(b or "")) for a, b in zip(long, out)], t.notes)
             t.close()
-            log = (folder / local.LOG).read_text(errors="replace").splitlines()
-            for line in [l for l in log if re.search(r"eval time|graphs reused|sampl", l)][-14:]:
-                say("  ", line[:170])
+            keys = {"undone": "geri al", "arrows": " ok", "cat dragged": "kedi", "lever": "kolu", "Captain": "Kaptan", "slack": "yüz yıl",
+                    "neck": "boyn", "wooden": "tahta", "ammo": "ephane", "river": "ehr|ehir", "guard fell": "uhaf|ekçi|öbet", "lead you": "götür|ulaştır",
+                    "throne": "taht", "hidden stage": "gizli", "Controller": "kolu", "pay for": "öde", "joke": "şaka", "spikes": "diken", "Double-tap": "çift|iki kez",
+                    "owe": "borç", "Dad": "Baba", "blacksmith": "demirci", "robot": "robot", "personal best": "rekor", "ten seconds": "saniye", "cocky": "çocuk"}  # fmt: skip
+            for a, b in zip(long, out):
+                lost = [k for k, v in keys.items() if k in a and not re.search(v, b, re.I)]
+                say("  eksik olabilir", lost, b if lost else "")
+            say("  örnek", out[1])
 
 
 kiyas(int(sys.argv[1]))

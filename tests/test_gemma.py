@@ -76,13 +76,13 @@ def test_long_line_is_asked_in_numbered_pieces(make):
     out = g.translate([text, "Bye now"])
     assert out[0].replace("<", "").replace(">", "") == text and out[1] == "<Bye now>"
     pieces = asked[-1][:-1]
-    assert len(pieces) == 5 and all(len(p) <= gemma._PIECE for p in pieces) and g._quick is None
+    assert len(pieces) == 20 and all(len(p) <= gemma._PIECE for p in pieces) and g._quick is None
 
 
 def test_skipped_sentences_are_noticed(make):
-    text = "The king is dead. No one has claimed the throne. The guards have left. Follow the light, it will lead you home."
-    g = make(answers={text: ["Kral öldü.", "Kral öldü. Taht boş. Muhafızlar gitti. Işığı izle, seni eve götürür."]})
-    assert g.translate([text, "Bye now"])[0].endswith("götürür.")
+    text = "The king is dead. No one has claimed the throne. The guards have left."
+    g = make(answers={text: ["Kral öldü.", "Kral öldü. Taht boş. Muhafızlar gitti."]})
+    assert g.translate([text, "Bye now"])[0].endswith("gitti.")
     g = make(answers={text: "Kral öldü."})
     assert g.translate([text]) == ["K" + text]
 

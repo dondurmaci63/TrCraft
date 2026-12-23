@@ -37,7 +37,7 @@ engine room = makine dairesi, crew quarters = mürettebat kamaraları, ammo = ce
 _CONTEXT = 8192  # aynı anda sorulan bütün istekler bunu paylaşır
 TOGETHER = 4  # aynı anda sorulan istek
 _LONGEST = 6000  # harf; daha uzun tek satırı küçük model cümle cümle çevirir
-_PIECE = 200  # harf; uzun satır cümle sonlarından bu boyda numaralı parçalara bölünür, tek parça sorulunca model cümle atlıyor
+_PIECE = 80  # harf; uzun satır cümle sonlarından bu boyda numaralı parçalara bölünür: 200 harfte bile model cümle atlayabiliyor
 _START = 900.0  # yavaş diskten 7 GB okumak dakikalar sürebilir (sn)
 _ANSWER = 1800.0
 _FAILED = "Güçlü yerel modeli açamadım."
@@ -89,7 +89,7 @@ def _bad(source: str, done: str) -> bool:
     return (
         sorted(_MARK.findall(source)) != sorted(_MARK.findall(done))
         or _is_garbage(source, done)
-        or (len(source) > 80 and len(done) < 0.45 * len(source))  # cümle atlamış (ölçülen en kısa doğru çeviri: 0,6)
+        or (len(source) > 60 and len(done) < 0.45 * len(source))  # cümle atlamış (ölçülen en kısa doğru çeviri: 0,6)
         or bool(_FOREIGN.search(done) and not _FOREIGN.search(source))
     )
 
@@ -229,7 +229,7 @@ class Gemma:
     def _ask(self, lines: list[str], first: int = 1) -> list[str]:
         """Aynı sayıda çeviri döndürür; gelmeyen satır boş kalır."""
         size = sum(map(len, lines))
-        most = min(4000, 60 * len(lines) + size)
+        most = min(4000, 24 * len(lines) + size // 2)  # ölçülen: 3 harfe 1 belirteç
         body = {
             "messages": [
                 {"role": "system", "content": PROMPT},

@@ -12,6 +12,8 @@ jobs:
       matrix:
         include:
           - {boy: 2, os: ubuntu-latest}
+          - {boy: 1, os: ubuntu-latest}
+          - {boy: 2, os: windows-latest}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
