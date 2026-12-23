@@ -7,13 +7,14 @@ import os
 import re
 import sys
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import formats
+from . import formats, risk
 from .backup import BackupError
 from .formats import plain
 from .model import FormatError
+from .risk import Risk
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,7 @@ class TextFile:
 class ScanResult:
     files: list[TextFile]
     notes: list[str]
-    anticheat: bool = False
+    risk: Risk = field(default_factory=Risk)
 
 
 # --- oyunlar ---------------------------------------------------------------
@@ -168,7 +169,7 @@ def find_text_files(
     formats.forget()
     every = _walk(game_dir)
     result = ScanResult([], [])
-    result.anticheat = any(re.match(r"(easyanticheat|battleye|eac_)", p, re.I) for p in _top_names(game_dir))
+    result.risk = risk.look(game_dir)
     todo = []
     for path in every:
         if not formats.module_for(path.name) or _SKIP_FILES.match(path.name):
@@ -208,15 +209,6 @@ def find_text_files(
     result.files.sort(key=lambda f: (not f.sure, -f.count))
     _add_notes(result, problems)
     return result
-
-
-def _top_names(game_dir: Path) -> list[str]:
-    names = []
-    for base, dirs, files in os.walk(game_dir):
-        names += dirs + files
-        if len(Path(base).relative_to(game_dir).parts) >= 2:
-            dirs.clear()
-    return names
 
 
 def _add_notes(result: ScanResult, problems: dict[str, str]) -> None:

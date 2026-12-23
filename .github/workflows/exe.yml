@@ -18,12 +18,15 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt pytest pyinstaller==6.22.3
       - run: python -m pytest -q
+      - run: python tools/surum.py surum.txt
       # --onedir: tek dosya her açılışta kendini geçici klasöre açıyor (ölçüm: 2-7 sn yerine 0,5 sn)
       - name: Paketle
         run: >
           pyinstaller --noconfirm --onedir --windowed --name TrCraft --paths .
           --collect-all UnityPy --collect-all TypeTreeGeneratorAPI --collect-all customtkinter
+          --collect-all ctranslate2 --collect-all sentencepiece
           --collect-submodules trcraft
+          --icon trcraft/simge.ico --add-data "trcraft/simge.ico;trcraft" --version-file surum.txt
           --exclude-module fmod_toolkit --exclude-module pyfmodex
           trcraft/__main__.py
       - name: Parçaları denetle
@@ -32,6 +35,32 @@ jobs:
           $p = Start-Process dist/TrCraft/TrCraft.exe --check -PassThru
           if (-not $p.WaitForExit(120000)) { $p.Kill($true); throw "Denetim bitmedi (hata penceresi açık kalmış olabilir)" }
           if ($p.ExitCode -ne 0) { throw "Denetim başarısız: $($p.ExitCode)" }
+      - uses: actions/cache@v5
+        with:
+          path: yerel
+          key: yerel-${{ hashFiles('trcraft/local.py') }}
+      # gerçek yerel çeviri modelini paketlenmiş uygulamayla indirir, açar ve birkaç cümle çevirir
+      - name: Yerel çeviriyi dene
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/TrCraft/TrCraft.exe --check, yerel -PassThru
+          if (-not $p.WaitForExit(600000)) { $p.Kill($true); throw "Yerel çeviri bitmedi" }
+          if (Test-Path yerel/deneme.txt) { Get-Content yerel/deneme.txt -Encoding utf8 }
+          if ($p.ExitCode -ne 0) { throw "Yerel çeviri başarısız: $($p.ExitCode)" }
+      # sunucuda C: ve D: gerçek zamanlı taramadan muaf; elle tarama bunu dinlemiyor (EICAR ile doğrulanıyor)
+      - name: Windows Defender taraması
+        shell: pwsh
+        run: |
+          $mp = "$env:ProgramFiles\Windows Defender\MpCmdRun.exe"
+          & $mp -SignatureUpdate
+          New-Item -ItemType Directory tuzak | Out-Null
+          Set-Content tuzak/eicar.com ('X5O!P%@AP[4\PZX54(P^)7CC)7}$' + 'EICAR-STANDARD-' + 'ANTIVIRUS-TEST-FILE!$H+H*') -NoNewline
+          & $mp -Scan -ScanType 3 -File "$PWD\tuzak" -DisableRemediation
+          if ($LASTEXITCODE -ne 2) { throw "Defender deneme virüsünü görmedi ($LASTEXITCODE), tarama güvenilir değil" }
+          Remove-Item tuzak -Recurse -Force
+          & $mp -Scan -ScanType 3 -File "$PWD\dist\TrCraft" -DisableRemediation
+          if ($LASTEXITCODE -ne 0) { throw "Defender TrCraft'ta bir şey buldu: $LASTEXITCODE" }
+          exit 0
       - name: Aç ve ekran görüntüsü al
         shell: pwsh
         run: |

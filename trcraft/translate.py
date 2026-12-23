@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+import http.client
 import json
 import re
 import sqlite3
@@ -14,8 +15,13 @@ import urllib.request
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from . import protect
+
+if TYPE_CHECKING:  # local.py bu modülü kullanır; çalışırken yalnız gerekince yüklenir
+    from . import local
+    from .corrections import Corrections
 
 # Ücretsiz ve Pro anahtarların adresi ayrı. ":fx" ile biten anahtar ücretsiz hesabındır.
 _GRACE = 10  # bir parça hata verince yoldaki öbür isteklerin beklendiği en uzun süre (sn)
@@ -31,6 +37,10 @@ class TranslateError(Exception):
 
 
 class Cancelled(Exception):
+    pass
+
+
+class _Unreachable(TranslateError):
     pass
 
 
@@ -55,9 +65,9 @@ def _post(url: str, data: bytes, headers: dict[str, str], waits: tuple[float, ..
             after = e.headers.get("Retry-After", "") if e.headers else ""
             if after.isdigit():
                 pause = min(max(pause, int(after)), 60)
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
             if pause is None:
-                raise TranslateError("Çeviri servisine ulaşılamadı. İnternet bağlantını kontrol et.") from e
+                raise _Unreachable("Çeviri servisine ulaşılamadı. İnternet bağlantını kontrol et.") from e
         time.sleep(pause)
     raise AssertionError
 
@@ -92,20 +102,43 @@ def _from_xml(text: str) -> str:
 
 
 _BAD_KEY = "DeepL anahtarın kabul edilmedi. Ayarlardan kontrol et."
+_FELL_BACK = "İnternetteki servise ulaşamadım, kalan metinleri bilgisayarındaki yerel çeviri çevirdi."
+_NO_MODEL = "Yerel çeviri modeli henüz inmemiş. Önce ayarlardan indir."
+_LOCAL_BATCH = 32  # küçük parça: vazgeçme çabuk olsun
+
+
+def _unreachable(error: TranslateError) -> bool:
+    """Bağlantı yok ya da servis meşgul/arızalı. Yanlış anahtar gibi hatalar sayılmaz."""
+    return isinstance(error, _Unreachable) or (isinstance(error, _HTTPFailure) and (error.code == 429 or error.code >= 500))
 
 
 class Translator:
-    def __init__(self, cache_path: Path, engine: str = "google", source: str = "en", key: str = "", game: str = ""):
+    def __init__(
+        self,
+        cache_path: Path,
+        engine: str = "google",
+        source: str = "en",
+        key: str = "",
+        game: str = "",
+        model: Path | None = None,
+        corrections: Corrections | None = None,
+    ):
         if engine == "deepl" and not (key and key.isascii() and key.isprintable()):
             raise TranslateError(_BAD_KEY)
         self.engine, self.source, self.key, self.game = engine, source, key, game
+        self.model, self.corrections = model, corrections
+        if engine == "local" and not self._model_ready():
+            raise TranslateError(_NO_MODEL)
+        self._local_model: local.Model | None = None
+        self._model_lock = threading.Lock()
+        self._offline = False
         self.notes: list[str] = []
         self._hosts = list(DEEPL_HOSTS if key.endswith(":fx") else DEEPL_HOSTS[::-1])
         self._quota_full = False
         self._lock = threading.Lock()
         self._closed = False
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        self._db = sqlite3.connect(cache_path, check_same_thread=False)
+        self._db = sqlite3.connect(cache_path, timeout=30, check_same_thread=False)
         self._db.execute("CREATE TABLE IF NOT EXISTS ceviri (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
 
     def close(self) -> None:
@@ -129,18 +162,58 @@ class Translator:
     def translate(
         self, texts: list[str], progress: Callable[[float], None] = lambda f: None, cancel: threading.Event | None = None
     ) -> list[str | None]:
-        """Yer tutucuları koruyarak çevirir. Önceden çevrilenler internetten istenmez."""
-        out = protect.translate_texts(texts, lambda b: self._batch(b, progress, cancel or threading.Event()))
+        """Yer tutucuları koruyarak çevirir. Önceden çevrilenler ve elle düzeltilenler servise gönderilmez."""
+        manual = self.corrections.manual() if self.corrections else {}
+        todo = [t for t in texts if t not in manual]
+        out = iter(protect.translate_texts(todo, lambda b: self._batch(b, progress, cancel or threading.Event())))
         fixes = _FIXES.get(self.game.casefold(), {})
-        return [fixes.get(source, done) for source, done in zip(texts, out, strict=True)]
+        results = [manual[t] if t in manual else fixes.get(t, next(out)) for t in texts]
+        if self.corrections:
+            self.corrections.record({t: done for t, done in zip(texts, results) if done is not None})
+        return results
 
-    def _call(self, chunk: list[str]) -> tuple[str, list[str]]:
+    def _call(self, chunk: list[str], cancel: threading.Event) -> tuple[str, list[str]]:
         """(kullanılan servis, çeviriler)"""
-        if self.engine == "deepl" and not self._quota_full:
-            out = self._deepl(chunk)
-            if out is not None:
-                return "deepl", out
-        return "google", _google(chunk, self.source)
+        if self.engine != "local" and not self._offline:
+            try:
+                if self.engine == "deepl" and not self._quota_full:
+                    out = self._deepl(chunk)
+                    if out is not None:
+                        return "deepl", out
+                return "google", _google(chunk, self.source)
+            except TranslateError as e:
+                if not (_unreachable(e) and self.source in ("en", "auto") and self._model_ready()):
+                    raise
+                with self._lock:
+                    if not self._offline:  # kalan parçalar servisi bir daha beklemez
+                        self._offline = True
+                        self.notes.append(_FELL_BACK)
+        return self._local_tag(), self._local(chunk, cancel)
+
+    def _model_ready(self) -> bool:
+        if self.model is None:
+            return False
+        from . import local
+
+        return local.ready(self.model)
+
+    def _local_tag(self) -> str:
+        from . import local
+
+        return f"local-{local.REVISION[:8]}"
+
+    def _local(self, texts: list[str], cancel: threading.Event) -> list[str]:
+        from . import local
+
+        out: list[str] = []
+        for i in range(0, len(texts), _LOCAL_BATCH):
+            with self._model_lock:  # model bir kez yüklenir, aynı anda tek iş yapar
+                if cancel.is_set():
+                    raise Cancelled
+                if self._local_model is None:
+                    self._local_model = local.Model(self.model)
+                out += self._local_model.translate(texts[i : i + _LOCAL_BATCH])
+        return out
 
     def _deepl(self, texts: list[str]) -> list[str] | None:
         """Aylık karakter hakkı dolduysa None: kalanı Google çevirir."""
@@ -188,11 +261,13 @@ class Translator:
 
     def _batch(self, texts: list[str], progress: Callable[[float], None], cancel: threading.Event) -> list[str]:
         done: dict[str, str] = {}
+        engine = self._local_tag() if self.engine == "local" else self.engine
         for t in texts:  # bu sırada çalışan istek yok, kilit gerekmez
-            row = self._db.execute("SELECT v FROM ceviri WHERE k=?", (self._cache_key(t, self.engine),)).fetchone()
+            row = self._db.execute("SELECT v FROM ceviri WHERE k=?", (self._cache_key(t, engine),)).fetchone()
             if row:
                 done[t] = row[0]
-        max_chars, max_items, workers = (6000, 50, 4) if self.engine == "deepl" else (4000, 100, 4)
+        limits = {"deepl": (6000, 50, 4), "local": (4000, _LOCAL_BATCH, 1)}
+        max_chars, max_items, workers = limits.get(self.engine, (4000, 100, 4))
         chunks: list[list[str]] = []
         size = 0
         for t in texts:
@@ -207,7 +282,7 @@ class Translator:
         def run(chunk: list[str]) -> dict[str, str]:
             if cancel.is_set():
                 raise Cancelled
-            used, out = self._call(chunk)
+            used, out = self._call(chunk, cancel)
             if len(out) != len(chunk):
                 raise TranslateError("Çeviri servisi eksik yanıt verdi. Tekrar dene.")
             self._remember(used, chunk, out)

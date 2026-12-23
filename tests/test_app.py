@@ -1,0 +1,300 @@
+"""Uygulamayı sahte oyunlarla baştan sona dener: uyarılar, yazma, düzeltme, geri alma. Ekran yoksa atlanır."""
+
+import json
+import os
+import time
+import tkinter
+from pathlib import Path
+from tkinter import ttk
+
+import pytest
+
+from trcraft import app as ui
+from trcraft import local, risk, scan, shortcut, translate, update
+
+SOURCE = {"play": "Play the game", "bye": "See you later {0}", "win": "You won"}
+
+
+def screen() -> bool:
+    try:
+        tkinter.Tk().destroy()
+    except tkinter.TclError:
+        return False
+    return True
+
+
+pytestmark = pytest.mark.skipif(not screen(), reason="ekran yok")
+
+
+class Bench:
+    """Uygulama + tek sahte oyun. `answers`: soru pencerelerine verilecek yanıtlar; `asked`: sorulanlar."""
+
+    def __init__(self, tmp: Path, monkeypatch):
+        self.dir = tmp / "Oyun ğış"
+        self.dir.mkdir()
+        self.file = self.dir / "en.json"
+        self.file.write_text(json.dumps(SOURCE), "utf-8")
+        self.original = self.file.read_bytes()
+        self.data = tmp / "veri"
+        self.data.mkdir()
+        self.asked: list[str] = []
+        self.answers: list[bool] = []
+        self.sent: list[str] = []
+        self.patch = monkeypatch
+        monkeypatch.setattr(ui.messagebox, "askyesno", lambda _t, text, **_k: (self.asked.append(text), self.answers.pop(0))[1])
+        monkeypatch.setattr(translate, "_google", lambda texts, _s: (self.sent.extend(texts), ["TR " + t for t in texts])[1])
+        monkeypatch.setattr(risk, "running", lambda _d: "")
+        self.app: ui.App | None = None
+
+    def open(self) -> ui.App:
+        self.app = ui.App(self.data, [scan.Game("Deneme", self.dir, "Steam"), scan.Game("Işık", self.dir / "yok", "Steam")])
+        self.app.report_callback_exception = self._fail
+        self.errors: list[BaseException] = []
+        return self.app
+
+    def _fail(self, _type, error, _tb) -> None:
+        self.errors.append(error)
+
+    def until(self, done, seconds: float = 20) -> None:
+        end = time.monotonic() + seconds
+        while not done():
+            assert time.monotonic() < end, f"bitmedi: {self.status}"
+            self.app.update()
+            time.sleep(0.01)
+        self.app.update()
+        assert not self.errors
+
+    @property
+    def status(self) -> str:
+        return self.app.status.cget("text")
+
+    def select(self) -> None:
+        self.app.select(self.app.games[0])
+        self.until(lambda: self.app.found is not None )
+
+    def translate(self) -> None:
+        self.app.translate()
+        self.until(lambda: not self.app.busy)
+
+    def text(self) -> dict[str, str]:
+        return json.loads(self.file.read_text("utf-8"))
+
+
+@pytest.fixture
+def bench(tmp_path, monkeypatch):
+    b = Bench(tmp_path, monkeypatch)
+    yield b
+    if b.app:
+        b.app.cancel.set()
+        b.app.destroy()
+
+
+def find(parent, kind, text: str = ""):
+    for child in parent.winfo_children():
+        if isinstance(child, kind) and (not text or child.cget("text") == text):
+            return child
+        if inner := find(child, kind, text):
+            return inner
+    return None
+
+
+def dialog(b: Bench):
+    b.app.update()
+    return next(w for w in b.app.winfo_children() if isinstance(w, ui.ctk.CTkToplevel))
+
+
+def test_translate_fix_and_restore(bench):
+    bench.open()
+    bench.select()
+    assert not bench.app.details.winfo_children()
+    bench.translate()
+    assert bench.text() == {"play": "TR Play the game", "bye": "TR See you later {0}", "win": "TR You won"}
+    assert not bench.asked
+
+    bench.app._open_corrections()
+    w = dialog(bench)
+    tree, box = find(w, ttk.Treeview), find(w, ui.ctk.CTkTextbox)
+    bench.app.update()
+    first, second, _ = tree.get_children()
+    assert tree.item(first, "values")[0] == SOURCE["play"]
+    box.delete("1.0", "end")
+    box.insert("1.0", "Oyunu oyna")
+    tree.selection_set(second)  # başka satıra geçince kendiliğinden saklanır
+    bench.app.update()
+    assert tree.item(first, "values")[1] == "Oyunu oyna"
+    box.delete("1.0", "end")
+    box.insert("1.0", "Görüşürüz")  # {0} eksik: satırda kalır, neden kaybolmaz
+    tree.selection_set(first)
+    bench.app.update()
+    assert tree.selection() == (second,)
+    assert box.get("1.0", "end-1c") == "Görüşürüz"
+    box.insert("end", " {0}")
+    bench.sent.clear()
+    find(w, ui.ctk.CTkButton, "Oyuna uygula").invoke()
+    bench.until(lambda: not bench.app.busy)
+    assert bench.text() == {"play": "Oyunu oyna", "bye": "Görüşürüz {0}", "win": "TR You won"}
+    assert not bench.sent
+
+    bench.app.restore()
+    bench.until(lambda: not bench.app.busy)
+    assert bench.file.read_bytes() == bench.original
+
+
+def test_corrections_reset_search_and_empty(bench):
+    bench.open()
+    bench.select()
+    bench.app._open_corrections()
+    assert "Yeniden çevir" in bench.status
+    bench.translate()
+    bench.app._open_corrections()
+    w = dialog(bench)
+    tree, box, search = find(w, ttk.Treeview), find(w, ui.ctk.CTkTextbox), find(w, ui.ctk.CTkEntry)
+    bench.app.update()
+    box.delete("1.0", "end")
+    box.insert("1.0", "Işıkla oyna")
+    find(w, ui.ctk.CTkButton, "Kaydet").invoke()
+    search.insert(0, "IŞIK")
+    search._entry.focus_force()
+    bench.app.update()
+    search._entry.event_generate("<KeyRelease>")
+    bench.app.update()
+    assert len(tree.get_children()) == 1
+    find(w, ui.ctk.CTkButton, "Sıfırla").invoke()
+    assert box.get("1.0", "end-1c") == "TR Play the game"
+
+
+def test_anticheat_warns_and_user_decides(bench):
+    (bench.dir / "EasyAntiCheat").mkdir()
+    (bench.dir / "EasyAntiCheat" / "EasyAntiCheat_EOS_Setup.exe").write_bytes(b"")
+    bench.open()
+    bench.select()
+    assert "Easy Anti-Cheat" in bench.status and "ban" in bench.status
+    bench.answers = [False]
+    bench.translate()
+    assert "BANLANABİLİR" in bench.asked[0] and bench.file.read_bytes() == bench.original
+    bench.answers = [True]
+    bench.translate()
+    assert bench.text()["play"] == "TR Play the game"
+    bench.select()
+    assert "Çevrim içi oynamadan önce" in bench.status
+
+
+def test_online_game_gets_a_mild_note(bench):
+    managed = bench.dir / "Oyun_Data" / "Managed"
+    managed.mkdir(parents=True)
+    (managed / "Mirror.dll").write_bytes(b"")
+    bench.open()
+    bench.select()
+    assert "çevrim içi modu olabilir" in bench.status
+    bench.translate()
+    assert not bench.asked
+
+
+def test_running_game_asks_first(bench):
+    bench.open()
+    bench.select()
+    bench.patch.setattr(risk, "running", lambda _d: "oyun.exe")
+    bench.answers = [False]
+    bench.translate()
+    assert "oyun.exe" in bench.asked[0] and bench.file.read_bytes() == bench.original
+
+
+def test_blocked_file_touches_nothing(bench):
+    bench.open()
+    bench.select()
+    bench.patch.setattr(risk, "blocked", lambda paths: paths[0])
+    bench.translate()
+    assert "en.json" in bench.status and not bench.sent and bench.file.read_bytes() == bench.original
+
+
+def test_local_service_downloads_once_then_translates(bench):
+    ready = []
+
+    def download(folder, progress, cancel):
+        progress(0.5)
+        ready.append(folder)
+
+    class Model:
+        def __init__(self, _folder):
+            pass
+
+        def translate(self, texts):
+            return ["Yerel " + t for t in texts]
+
+    bench.patch.setattr(local, "download", download)
+    bench.patch.setattr(local, "ready", lambda _f: bool(ready))
+    bench.patch.setattr(local, "Model", Model)
+    (bench.data / "ayarlar.json").write_text('{"service": "local"}', "utf-8")
+    bench.open()
+    bench.select()
+    bench.app.translate()
+    bench.until(lambda: ready and not bench.app.busy and bench.app.backup.is_patched)
+    assert bench.text()["play"] == "Yerel Play the game" and not bench.sent
+
+
+def test_local_download_can_be_cancelled(bench):
+    def download(_folder, _progress, cancel):
+        assert cancel.wait(10)
+        raise local.Stopped
+
+    bench.patch.setattr(local, "download", download)
+    bench.open()
+    bench.app._get_model()
+    bench.app.update()
+    bench.app.primary.invoke()
+    bench.until(lambda: not bench.app.busy)
+    assert "durdurdun" in bench.status
+    bench.app.primary.invoke()
+    assert "oyununu seç" in bench.status
+
+
+def test_settings(bench):
+    bench.open()
+    bench.app._open_settings()
+    w = dialog(bench)
+    choice, save = find(w, ui.ctk.CTkSegmentedButton), find(w, ui.ctk.CTkButton, "Kaydet")
+    assert choice.get() == "Google"
+    for name in ui.SERVICES.values():
+        find(choice, ui.ctk.CTkButton, name).invoke()
+        bench.app.update()
+    find(choice, ui.ctk.CTkButton, "DeepL").invoke()
+    save.invoke()  # anahtarsız DeepL kaydedilmez
+    assert w.winfo_exists()
+    find(w, ui.ctk.CTkEntry).insert(0, "gizli:fx")
+    save.invoke()
+    assert ui.Settings.load(bench.data / "ayarlar.json").engine == "deepl"
+
+
+def test_old_settings_keep_working(tmp_path):
+    path = tmp_path / "ayarlar.json"
+    path.write_text('{"deepl_key": "a:fx", "folders": []}', "utf-8")
+    assert ui.Settings.load(path).engine == "deepl"
+    path.write_text("{}", "utf-8")
+    assert ui.Settings.load(path).engine == "google"
+
+
+def test_first_launch_offers_shortcut_once(bench, tmp_path):
+    made = []
+    bench.patch.setattr(update, "installed_exe", lambda: tmp_path / "TrCraft.exe")
+    bench.patch.setattr(update, "newer", lambda: None)
+    bench.patch.setattr(shortcut, "exists", lambda: False)
+    bench.patch.setattr(shortcut, "create", lambda exe: made.append(exe))
+    bench.open()
+    assert "kısayol" in bench.status and not made
+    bench.app.primary.invoke()
+    assert made == [tmp_path / "TrCraft.exe"] and "masaüstünde" in bench.status
+    bench.app.destroy()
+    bench.open()
+    assert "kısayol" not in bench.status
+
+
+def test_search_hides_rows(bench):
+    bench.open()
+    bench.app.search.insert(0, "ışık")
+    bench.app._filter_games()
+    shown = [bool(row.grid_info()) for row in bench.app._rows.values()]
+    assert shown == [False, True]
+
+
+def test_window_icon():
+    assert ui.ICON.is_file() and os.path.getsize(ui.ICON) > 1000

@@ -2,18 +2,36 @@ import sys
 from pathlib import Path
 
 
-def check() -> None:
-    """Paketlenen .exe'nin bütün parçaları içinde mi? Eksikse hata koduyla kapanır (derleme sırasında kullanılır)."""
+def check(model: str = "") -> None:
+    """Paketlenen .exe'nin bütün parçaları içinde mi? Eksikse hata koduyla kapanır (derleme sırasında kullanılır).
+
+    `model` verilirse yerel çeviriyi o klasöre indirip birkaç cümle çevirir, sonucu deneme.txt'ye yazar.
+    """
+    import tempfile
+    import threading
     import urllib.request
+
+    import ctranslate2  # noqa: F401
+    import sentencepiece  # noqa: F401
 
     from TypeTreeGeneratorAPI import TypeTreeGenerator
     from UnityPy.helpers.Tpk import get_typetree_node  # noqa: F401
 
-    from trcraft import app  # noqa: F401
+    from trcraft import app, local, shortcut
     from trcraft.formats import gmfont, locres, pak, renpy, unity  # noqa: F401
 
     TypeTreeGenerator("2021.3.1f1")
     urllib.request.urlopen("https://github.com", timeout=60).close()  # güncelleme ve çeviri için HTTPS
+    assert app.ICON.is_file()
+    with tempfile.TemporaryDirectory() as folder:
+        assert shortcut.create(Path(sys.executable), Path(folder)).stat().st_size
+    if model:
+        if not local.ready(Path(model)):
+            local.download(Path(model), lambda _f: None, threading.Event())
+        texts = ["New Game", "Resume", "Welcome, ninja! Press {0} to jump.", "{0} lives left", "ENGINE ROOM", "You did it. Impressive."]
+        out = local.Model(Path(model)).translate(texts)
+        Path(model, "deneme.txt").write_text("\n".join(f"{a} => {b}" for a, b in zip(texts, out, strict=True)), "utf-8")
+        assert out[0] == "Yeni Oyun" and "{0}" in out[2] and "{0}" in out[3]
 
 
 def install(exe: Path) -> None:
@@ -34,8 +52,8 @@ def install(exe: Path) -> None:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--check"]:
-        check()
+    if sys.argv[1:2] == ["--check"]:
+        check(*sys.argv[2:])
     elif len(sys.argv) == 3 and sys.argv[1] == "--install":
         install(Path(sys.argv[2]))
     else:
