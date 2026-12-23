@@ -1,0 +1,54 @@
+name: Windows uygulaması
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -r requirements.txt pytest pyinstaller==6.22.3
+      - run: python -m pytest -q
+      - name: Paketle
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name TrCraft --paths .
+          --collect-all UnityPy --collect-all TypeTreeGeneratorAPI --collect-all customtkinter
+          --collect-submodules trcraft
+          --exclude-module fmod_toolkit --exclude-module pyfmodex
+          trcraft/__main__.py
+      - name: Parçaları denetle
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/TrCraft.exe --check -PassThru
+          if (-not $p.WaitForExit(120000)) { $p.Kill($true); throw "Denetim bitmedi (hata penceresi açık kalmış olabilir)" }
+          if ($p.ExitCode -ne 0) { throw "Denetim başarısız: $($p.ExitCode)" }
+      - name: Aç ve ekran görüntüsü al
+        shell: pwsh
+        run: |
+          $p = Start-Process dist/TrCraft.exe -PassThru
+          Start-Sleep 25
+          if ($p.HasExited) { throw "Uygulama kapandı: $($p.ExitCode)" }
+          python -c "from PIL import ImageGrab; ImageGrab.grab().save('ekran.png')"
+          $title = (Get-Process TrCraft | Where-Object MainWindowTitle).MainWindowTitle
+          Stop-Process -Name TrCraft -Force
+          if ($title -ne "TrCraft") { throw "Pencere açılmadı: '$title'" }
+      - uses: actions/upload-artifact@v7
+        with:
+          name: TrCraft
+          path: dist/TrCraft.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ekran
+          path: ekran.png
+          if-no-files-found: ignore

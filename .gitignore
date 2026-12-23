@@ -1,0 +1,11 @@
+__pycache__/
+.pytest_cache/
+.venv/
+build/
+dist/
+*.spec
+# Oyunların özgün dosyaları depoya girmez
+data.win
+*.pak
+*.assets
+*.locres

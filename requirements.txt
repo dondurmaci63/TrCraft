@@ -1,0 +1,4 @@
+customtkinter==6.0.0
+pillow==13.0.0
+TypeTreeGeneratorAPI==0.0.10
+UnityPy==1.25.4
