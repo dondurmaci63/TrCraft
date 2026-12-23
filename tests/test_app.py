@@ -2,6 +2,7 @@
 
 import json
 import os
+import sys
 import time
 import tkinter
 from dataclasses import replace
@@ -16,7 +17,20 @@ from trcraft import local, risk, scan, shortcut, translate, update
 SOURCE = {"play": "Play the game", "bye": "See you later {0}", "win": "You won"}
 
 
+def steady(make, tries: int = 5):
+    """Windows sunucusu art arda pencere açılırken Tcl'in kendi dosyalarını ara sıra okuyamıyor; yalnız o hatada yeniden dener."""
+    for left in reversed(range(tries)):
+        try:
+            return make()
+        except tkinter.TclError as e:
+            if not left or "Can't find a usable" not in str(e):
+                raise
+            time.sleep(0.5)
+
+
 def screen() -> bool:
+    if sys.platform == "win32":  # orada ekran hep var; bir aksaklık testleri sessizce atlatmasın
+        return True
     try:
         tkinter.Tk().destroy()
     except tkinter.TclError:
@@ -48,7 +62,8 @@ class Bench:
         self.app: ui.App | None = None
 
     def open(self, note: str = "") -> ui.App:
-        self.app = ui.App(self.data, [scan.Game("Deneme", self.dir, "Steam"), scan.Game("Işık", self.dir / "yok", "Steam")], note)
+        games = [scan.Game("Deneme", self.dir, "Steam"), scan.Game("Işık", self.dir / "yok", "Steam")]
+        self.app = steady(lambda: ui.App(self.data, games, note))
         self.app.report_callback_exception = self._fail
         self.errors: list[BaseException] = []
         return self.app
