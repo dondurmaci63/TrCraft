@@ -354,3 +354,51 @@ def test_steam_and_epic_detection(tmp_path):
     assert [g.name for g in scan.steam_games(lib)] == ["Foo Game"]
     (tmp_path / "a.item").write_text(json.dumps({"DisplayName": "Bar", "InstallLocation": str(lib)}))
     assert [g.name for g in scan.epic_games(tmp_path)] == ["Bar"]
+
+
+def test_finished_chunks_are_kept_when_another_fails(tmp_path, monkeypatch):
+    """DeepL karakteri harcanmış çeviri, başka parça hata verse de önbelleğe girer."""
+    import time
+
+    asked, broken = [], [True]
+
+    def post(url, data, headers, waits=()):
+        texts = json.loads(data)["text"]
+        if broken[0] and "Line a" in texts:
+            time.sleep(0.1)
+            raise translate._HTTPFailure(500)
+        time.sleep(0.3)  # hata geldiğinde bu istek hâlâ yolda
+        asked.extend(texts)
+        return json.dumps({"translations": [{"text": "T" + t} for t in texts]}).encode()
+
+    monkeypatch.setattr(translate, "_post", post)
+    many = [f"Line {'a' * i}" for i in range(1, 101)]
+    first = _deepl(tmp_path)
+    with pytest.raises(translate.TranslateError):
+        first.translate(many)
+    first.close()
+    assert asked == many[50:]
+    broken[0] = False
+    assert _deepl(tmp_path).translate(many) == ["T" + m for m in many]
+    assert sorted(asked) == sorted(many)  # hiçbiri iki kez istenmedi
+
+
+def test_late_answer_after_close_is_ignored(tmp_path):
+    t = translate.Translator(tmp_path / "c.db")
+    t.close()
+    t._remember("google", ["a"], ["b"])
+
+
+def test_patch_reuses_scan_but_notices_changed_file(tmp_path, monkeypatch):
+    from trcraft import formats
+
+    file = tmp_path / "en.json"
+    file.write_text('{"a": "One day"}')
+    reads, real = [], formats._extract
+    monkeypatch.setattr(formats, "_extract", lambda *a: reads.append(a) or real(*a))
+    formats.forget()
+    for _ in range(2):
+        assert [u.text for u in formats.extract("en.json", file, file)] == ["One day"]
+    assert len(reads) == 1
+    file.write_text('{"a": "Two long days"}')
+    assert [u.text for u in formats.extract("en.json", file, file)] == ["Two long days"]

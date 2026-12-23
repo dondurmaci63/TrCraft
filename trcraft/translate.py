@@ -12,12 +12,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from . import protect
 
 # Ücretsiz ve Pro anahtarların adresi ayrı. ":fx" ile biten anahtar ücretsiz hesabındır.
+_GRACE = 10  # bir parça hata verince yoldaki öbür isteklerin beklendiği en uzun süre (sn)
 DEEPL_HOSTS = ("https://api-free.deepl.com", "https://api.deepl.com")
 
 
@@ -98,12 +99,23 @@ class Translator:
         self._hosts = list(DEEPL_HOSTS if key.endswith(":fx") else DEEPL_HOSTS[::-1])
         self._quota_full = False
         self._lock = threading.Lock()
+        self._closed = False
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(cache_path, check_same_thread=False)
         self._db.execute("CREATE TABLE IF NOT EXISTS ceviri (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
 
     def close(self) -> None:
-        self._db.close()
+        with self._lock:
+            self._closed = True
+            self._db.close()
+
+    def _remember(self, engine: str, texts: list[str], out: list[str]) -> None:
+        """Her parça biter bitmez kaydedilir; iş yarıda kalırsa aynı metin için yeniden hak harcanmaz."""
+        rows = [(self._cache_key(a, engine), b) for a, b in zip(texts, out)]
+        with self._lock:
+            if not self._closed:  # vazgeçilen işin geç gelen yanıtı
+                with self._db:
+                    self._db.executemany("INSERT OR REPLACE INTO ceviri VALUES (?,?)", rows)
 
     def _cache_key(self, text: str, engine: str) -> str:
         # DeepL oyunun adını bağlam olarak kullanır; bir oyunun çevirisi başka oyuna taşınmaz.
@@ -170,11 +182,11 @@ class Translator:
 
     def _batch(self, texts: list[str], progress: Callable[[float], None], cancel: threading.Event) -> list[str]:
         done: dict[str, str] = {}
-        for t in texts:
+        for t in texts:  # bu sırada çalışan istek yok, kilit gerekmez
             row = self._db.execute("SELECT v FROM ceviri WHERE k=?", (self._cache_key(t, self.engine),)).fetchone()
             if row:
                 done[t] = row[0]
-        max_chars, max_items, workers = (6000, 50, 2) if self.engine == "deepl" else (4000, 100, 4)
+        max_chars, max_items, workers = (6000, 50, 4) if self.engine == "deepl" else (4000, 100, 4)
         chunks: list[list[str]] = []
         size = 0
         for t in texts:
@@ -186,34 +198,34 @@ class Translator:
             chunks[-1].append(t)
             size += len(t) + 1
 
-        def run(chunk: list[str]) -> tuple[str, list[str]]:
+        def run(chunk: list[str]) -> dict[str, str]:
             if cancel.is_set():
                 raise Cancelled
-            return self._call(chunk)
-
-        def result(future: Future) -> tuple[str, list[str]]:
-            while not future.done():
-                if cancel.is_set():
-                    raise Cancelled
-                wait([future], timeout=0.2)
-            return future.result()
+            used, out = self._call(chunk)
+            if len(out) != len(chunk):
+                raise TranslateError("Çeviri servisi eksik yanıt verdi. Tekrar dene.")
+            self._remember(used, chunk, out)
+            return dict(zip(chunk, out))
 
         if chunks:
             pool = ThreadPoolExecutor(workers)
+            pending = {pool.submit(run, chunk) for chunk in chunks}
             try:
-                futures = [pool.submit(run, chunk) for chunk in chunks]
-                for n, (chunk, future) in enumerate(zip(chunks, futures), 1):
-                    used, out = result(future)
-                    if len(out) != len(chunk):
-                        raise TranslateError("Çeviri servisi eksik yanıt verdi. Tekrar dene.")
-                    done.update(zip(chunk, out))
-                    with self._db:
-                        self._db.executemany(
-                            "INSERT OR REPLACE INTO ceviri VALUES (?,?)", [(self._cache_key(a, used), b) for a, b in zip(chunk, out)]
-                        )
-                    progress(n / len(chunks))
+                while pending:
+                    ready, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                    for future in ready:
+                        done.update(future.result())
+                    if ready:
+                        progress(1 - len(pending) / len(chunks))
                     if cancel.is_set():
                         raise Cancelled
+            except TranslateError:
+                # Yoldaki istekler de bitip önbelleğe girsin: DeepL onların karakterini zaten saydı.
+                pending = {f for f in pending if not f.cancel()}
+                until = time.monotonic() + _GRACE
+                while pending and not cancel.is_set() and time.monotonic() < until:
+                    pending = wait(pending, timeout=0.2).not_done
+                raise
             finally:
                 pool.shutdown(wait=False, cancel_futures=True)  # takılan istek kullanıcıyı bekletmesin
         return [done[t] for t in texts]

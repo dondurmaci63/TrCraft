@@ -198,7 +198,7 @@ def _table_slots(tree: dict):
             yield str(row["m_Id"]), row, "m_Localized"
 
 
-def _text_asset(obj, prefix: str, tr):
+def _text_asset(obj, prefix: str, tr, seen: dict):
     tree = obj.parse_as_dict()
     script = tree.get("m_Script")
     if not isinstance(script, str):
@@ -222,15 +222,25 @@ def _text_asset(obj, prefix: str, tr):
     return units
 
 
-def _behaviour(obj, prefix: str, tr):
+def _class_name(obj, seen: dict) -> str:
+    """Aynı betiği kullanan binlerce nesne için betik bir kez okunur."""
+    pointer = obj.parse_monobehaviour_head().m_Script
+    key = (id(obj.assets_file), pointer.m_FileID, pointer.m_PathID)
+    if key not in seen:
+        seen[key] = pointer.deref_parse_as_object().m_ClassName
+    return seen[key]
+
+
+def _behaviour(obj, prefix: str, tr, seen: dict):
     try:
         if _typetreeless(obj):
             env = obj.assets_file.environment
             if env.typetree_generator is None:
                 return []
-            script = obj.parse_monobehaviour_head().m_Script.deref_parse_as_object()
-            if script.m_ClassName not in _SCRIPT_CLASSES:
+            if _class_name(obj, seen) not in _SCRIPT_CLASSES:
                 return []
+        elif not any(n.m_Name in ("mSource", "m_TableData") for n in obj.serialized_type.node.m_Children):
+            return []  # metin alanı yok; nesneyi çözmeye gerek yok
         tree = obj.parse_as_dict()
         slots = [*_i2_slots(tree), *_table_slots(tree)]
         if not slots:
@@ -262,7 +272,7 @@ def _behaviour(obj, prefix: str, tr):
 
 def _walk(files, tr=None):
     """Bütün birimleri döndürür; tr verilirse nesneleri yerinde değiştirir."""
-    units = []
+    units, seen = [], {}
     for asset in files:
         file_prefix = f"{asset.name}/" if len(files) > 1 else ""
         for obj in list(asset.objects.values()):
@@ -270,7 +280,7 @@ def _walk(files, tr=None):
             if handler is None:
                 continue
             try:
-                units += handler(obj, f"{file_prefix}{obj.path_id}/", tr)
+                units += handler(obj, f"{file_prefix}{obj.path_id}/", tr, seen)
             except FormatError:
                 raise
             except Exception as exc:

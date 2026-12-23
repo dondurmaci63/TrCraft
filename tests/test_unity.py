@@ -328,3 +328,13 @@ def test_release_build_with_broken_il2cpp_is_skipped(tmp_path):
     meta.mkdir(parents=True)
     (meta / "global-metadata.dat").write_bytes(b"broken")
     assert unity.extract_path(path) == []
+
+
+def test_script_is_read_once_per_class(tmp_path, monkeypatch):
+    path, spec = release_game(tmp_path, ("PlayerStats", "LanguageSourceAsset"))
+    monkeypatch.setattr(unity, "_generator", lambda *args: FakeGenerator(spec))
+    seen = {}
+    with unity._opened(None, str(path)) as (_env, _main, files):
+        objects = list(files[0].objects.values())
+        assert [unity._class_name(o, seen) for o in objects * 2] == ["PlayerStats", "LanguageSourceAsset"] * 2
+    assert len(seen) == 2

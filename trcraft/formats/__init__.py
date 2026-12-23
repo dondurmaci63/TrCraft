@@ -50,8 +50,34 @@ def sidecar(rel: str) -> str | None:
     return make(rel) if make else None
 
 
+_units: dict[tuple, list[Unit]] = {}
+
+
+def forget() -> None:
+    """Taramadan taramaya bellek birikmesin."""
+    _units.clear()
+
+
 def extract(rel: str, target: Path, original: Path) -> list[Unit]:
-    """`target` oyundaki dosya, `original` özgün içeriğin durduğu yer (yamasızsa aynı dosya)."""
+    """`target` oyundaki dosya, `original` özgün içeriğin durduğu yer (yamasızsa aynı dosya).
+
+    Taramada okunan dosya yamalarken yeniden okunmaz; boyutu ya da tarihi değişmişse okunur.
+    """
+    key = (rel, _stamp(target), _stamp(original))
+    if key not in _units:
+        _units[key] = _extract(rel, target, original)
+    return _units[key]
+
+
+def _stamp(path: Path) -> tuple:
+    try:
+        stat = path.stat()
+    except OSError:  # dosya yoksa kararı biçim modülü verir
+        return str(path), None
+    return str(path), stat.st_size, stat.st_mtime_ns
+
+
+def _extract(rel: str, target: Path, original: Path) -> list[Unit]:
     module = module_for(rel)
     if hasattr(module, "sidecar"):
         return module.extract_path(target)
@@ -68,13 +94,13 @@ def build(rel: str, target: Path, original: Path, tr: dict[str, str]) -> bytes:
     data = original.read_bytes()
     if hasattr(module, "extract_path"):
         patched = module.apply_path(target, tr, data)
-        same = [u.id for u in module.extract_path(target, patched)] == [u.id for u in module.extract_path(target, data)]
+        same = [u.id for u in module.extract_path(target, patched)] == [u.id for u in extract(rel, target, original)]
     else:
         patched = module.apply(data, rel, tr)
         if hasattr(module, "intact"):
             same = module.intact(data, patched, tr)
         else:
-            same = len(module.extract(patched, rel)) == len(module.extract(data, rel))
+            same = len(module.extract(patched, rel)) == len(extract(rel, target, original))
     if not same:
         raise FormatError("Yamalı dosya denetimi geçemedi, özgün hali bırakıldı")
     return patched

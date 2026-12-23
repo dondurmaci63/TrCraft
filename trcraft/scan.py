@@ -165,13 +165,16 @@ def find_text_files(
 ) -> ScanResult:
     """`original` yamalı oyunda bir dosyanın özgün halinin yolunu verir (Backup.original_path)."""
     original = original or (lambda rel: game_dir / rel)
+    formats.forget()
     every = _walk(game_dir)
     result = ScanResult([], [])
     result.anticheat = any(re.match(r"(easyanticheat|battleye|eac_)", p, re.I) for p in _top_names(game_dir))
     todo = []
     for path in every:
+        if not formats.module_for(path.name) or _SKIP_FILES.match(path.name):
+            continue
         rel = path.relative_to(game_dir)
-        if formats.module_for(path.name) and not _SKIP_FILES.match(path.name) and _language(rel) != "other":
+        if _language(rel) != "other":
             todo.append((path, rel))
     problems: dict[str, str] = {}
     for i, (path, rel) in enumerate(todo):
