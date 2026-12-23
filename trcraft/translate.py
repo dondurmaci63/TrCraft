@@ -22,6 +22,10 @@ _GRACE = 10  # bir parça hata verince yoldaki öbür isteklerin beklendiği en 
 DEEPL_HOSTS = ("https://api-free.deepl.com", "https://api.deepl.com")
 
 
+# Tek başına anlamı belirsiz sözcüklerin o oyundaki doğru karşılığı
+_FIXES = {"10 second ninja x": {"deck": "güverte"}}  # gemi güvertesi, kart destesi değil
+
+
 class TranslateError(Exception):
     """Çeviri servisi yanıt vermedi. Mesaj kullanıcıya gösterilir."""
 
@@ -126,7 +130,9 @@ class Translator:
         self, texts: list[str], progress: Callable[[float], None] = lambda f: None, cancel: threading.Event | None = None
     ) -> list[str | None]:
         """Yer tutucuları koruyarak çevirir. Önceden çevrilenler internetten istenmez."""
-        return protect.translate_texts(texts, lambda b: self._batch(b, progress, cancel or threading.Event()))
+        out = protect.translate_texts(texts, lambda b: self._batch(b, progress, cancel or threading.Event()))
+        fixes = _FIXES.get(self.game.casefold(), {})
+        return [fixes.get(source, done) for source, done in zip(texts, out, strict=True)]
 
     def _call(self, chunk: list[str]) -> tuple[str, list[str]]:
         """(kullanılan servis, çeviriler)"""

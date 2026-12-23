@@ -40,6 +40,9 @@ def tokens(text: str) -> list[str]:
 
 def is_safe(source: str, translated: str) -> bool:
     """İşaretlerin hepsi duruyor mu ve sırası önemli olanlar aynı sırada mı?"""
+    for number in re.findall(r"(?<![%\w])(\d+)%(?![\w%])", source):  # "90%" Türkçede "%90" yazılır, işaret değildir
+        if f"%{number}" not in TOKEN.findall(source):
+            translated = re.sub(rf"%{number}(?!\d)", f"{number}% ", translated, count=1)
     a, b = tokens(source), tokens(translated)
     if Counter(a) != Counter(b):
         return False

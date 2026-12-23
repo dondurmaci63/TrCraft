@@ -21,6 +21,8 @@ CALLS = [
     ("draw_text", "Drücke eine Taste und warte"),
 ]
 COMPARED = "Level Select"
+JOINED = ("Hero", "Standing")  # asset_get_index("Hero" + "Standing")
+LOUD = ["Engine room", "Natalie"]  # string_upper(...)
 
 
 def u32(*v):
@@ -46,9 +48,11 @@ def atlas() -> tuple[bytes, list[tuple]]:
     return out.getvalue(), glyphs
 
 
-def build(version: int = 15, code: bool = True, major: int = 1, fields: int = 1) -> bytes:
+def build(version: int = 15, code: bool = True, major: int = 1, fields: int = 1, names: bool = False) -> bytes:
     png, glyphs = atlas()
     strings = [t for _, t in CALLS] + [COMPARED] + sorted({f for f, _ in CALLS}) + ["fnt"]
+    if names:
+        strings += [*JOINED, *LOUD, "asset_get_index", "string_upper"]
     out = bytearray(b"FORM\0\0\0\0")
 
     def chunk(name: str, body) -> int:
@@ -81,6 +85,13 @@ def build(version: int = 15, code: bool = True, major: int = 1, fields: int = 1)
             sites.setdefault(func, []).append(start + len(ops))
             ops.extend(u32(0xD9020001, 0, 0x9E050000))
         ops.extend(u32(0xC0060000, len(CALLS), 0x15560300))
+        if names:
+            one, two, *loud = map(strings.index, (*JOINED, *LOUD))
+            ops.extend(u32(0xC0060000, one, 0xC0060000, two, 0x0C660000))
+            for func, push in [("asset_get_index", [])] + [("string_upper", [0xC0060000, i]) for i in loud]:
+                ops.extend(u32(*push))
+                sites.setdefault(func, []).append(start + len(ops))
+                ops.extend(u32(0xD9020001, 0, 0x9E050000))
         return u32(1, b + 8) + struct.pack("<IIHHiI", 0, len(ops), 0, 0, 8, 0) + ops
 
     chunk("CODE", body)
@@ -123,6 +134,16 @@ def ids(data):
 def test_picks_only_texts_shown_on_screen():
     assert module_for("x/data.win") is gm
     assert set(ids(build())) == {"Press any key to start", "First line of the text"}
+
+
+def test_names_built_from_pieces_stay_and_upper_case_is_turkish():
+    data = build(names=True)
+    key = ids(data)
+    assert not set(JOINED) & set(key)  # çevrilirse oyun resmi bulamaz
+    new = gm.apply(data, "data.win", {key["Engine room"]: "Makine dairesi", key["Natalie"]: "Natalie"})
+    f = gm._parse(new)
+    texts = [f.raw(p + 4).decode() for p in f.pointers]
+    assert "MAKİNE DAİRESİ" in texts and "Natalie" in texts
 
 
 def test_round_trip_adds_letters_and_keeps_the_rest():

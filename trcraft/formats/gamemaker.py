@@ -26,8 +26,20 @@ _KEY_CALLS = re.compile(
     r"|font_add|sprite_add|sprite_replace|background_|sound_|audio_|room_|object_|script_|shader_|layer_|keyboard_|gamepad_|gml_"
     r"|parameter_|directory_|working_|zip_|network_|event_|extension_|external_|achievement_|analytics_|texture|tag_|gxc_"
     r"|real$|string_pos|string_count|string_digits|string_letters|show_debug|debug_|trace|log$|@@)"
-    r"|(?i:achievement|richpresence|savegame|loadgame|playsound|playmusic)"
+    r"|(?i:.*(?:achievement|richpresence|savegame|loadgame|playsound|playmusic))"
 )
+# Yazıyı bir kaynağın ya da kaydın adı olarak kullanan işlevler. Oraya değişken üzerinden ya da
+# parça parça ("spr_" + kostüm + "Standing") varan yazılar da addır.
+_NAME_CALLS = [  # argüman sırasına göre; ini_write_string'in üçüncü argümanı ad değil, yazının kendisidir
+    re.compile(
+        r"(ini_|file_|buffer_(save|load)|asset_get|steam_|sprite_add|sprite_replace|background_add|audio_create|achievement_|variable_global)"
+        r"|(?i:.*(?:achievement|richpresence))"
+    ),
+    re.compile(r"ini_|buffer_(save|load)|ds_map_(find_value|exists|delete|add|set|replace)|variable_instance|variable_struct|struct_"),
+]
+_USED_AS_NAME = ("ad", "")
+_GIVES_NAME = re.compile(r"\w+_get_name$")
+_SAME_TEXT = re.compile(r"string(_lower|_copy|_delete|_insert|_replace|_replace_all|_hash_to_newline)?$")
 _FOREIGN_LETTERS = re.compile(r"[\u0370-\u1fff\u2e80-\ud7ff¿¡ñßãõąćęłńśźżěščřžåæøœÿêèùûîïëâôäöüéíóúáàçÊÈÙÛÎÏËÂÔÄÖÜÉÍÓÚÁÀÇÑÃÕ]")
 _FOREIGN_WORDS = re.compile(
     r"\b(der|das|und|ist|nicht|ein|eine|du|dich|dir|mein|wir|sie|mit|auf|für|aber|wie|ich|hast|bist|von"
@@ -43,6 +55,7 @@ _ENGLISH_WORDS = re.compile(
     re.I,
 )
 _NAME = re.compile(r"\w*[a-z][A-Z]\w*|\.\w+")  # HardMode, .sav
+_LABEL = re.compile(r"[^.,!?…\n]{1,30}")  # tabela, düğme; cümle değil
 _LOWER_WORD = re.compile(r"[a-z0-9_]+")
 # "#" yalnızca GameMaker 1'de satır başıdır; 2'de olduğu gibi görünür.
 _LINE = {True: r"(?:\r?\n|(?<!\\)#)", False: r"(?:\r?\n)"}
@@ -161,6 +174,142 @@ def _uses(f: _File) -> dict[int, set]:
     return uses
 
 
+def _variable_names(f: _File) -> dict[int, str]:
+    """Değişken kullanan komutun adresi -> değişkenin adı."""
+    names: dict[int, str] = {}
+    if "VARI" not in f.chunks:
+        return names
+    base, size = f.chunks["VARI"]
+    code, code_size = f.chunks["CODE"]
+    for record in range(base + 12, base + size - 19, 20):
+        name_at, _, _, count, at = struct.unpack_from("<IiiiI", f.data, record)
+        if count <= 0:
+            continue
+        name = f.raw(name_at).decode("utf-8", "replace")
+        if name.startswith("image_"):  # yalnızca sayı tutar
+            name = "?"
+        for _ in range(count):
+            if not code <= at <= code + code_size - 8 or f.data[at + 3] not in (*_PUSH, _POP):
+                break
+            names[at] = name
+            at += f.u32(at + 4) & 0x7FFFFFF
+    return names
+
+
+def _flows(f: _File) -> tuple[set[int], set[int]]:
+    """Yazıları değişkenler ve işlevler boyunca izler: (ad olarak kullanılanlar, büyük harfe çevrilenler)."""
+    calls, variables = _call_names(f), _variable_names(f)
+    returned: dict[str, set[int]] = defaultdict(set)  # işlev -> olduğu gibi geri verdiği argümanlar
+    for (kind, name, *_), values in _graph(f, calls, variables, returned).items():
+        if kind == "r":
+            returned[name] |= {n[2] for n in values if isinstance(n, tuple) and n[:2] == ("a", name)}
+    sources = _graph(f, calls, variables, returned)
+
+    def reaching(goal: tuple) -> set[int]:
+        seen, todo = set(), [goal]
+        while todo:
+            for node in sources.get(todo.pop(), ()):
+                if node not in seen:
+                    seen.add(node)
+                    todo.append(node)
+        return {n for n in seen if isinstance(n, int)}
+
+    # Büyük harf yalnızca kısa yoldan izlenir: uzun zincirler genel amaçlı değişkenlerden geçer
+    # ve küçük harfle görünen konuşmaları da kapsar.
+    upper, near = set(), {("a", "string_upper", 0)}
+    for _ in range(3):
+        near = {n for goal in near for n in sources.get(goal, ())}
+        upper |= {n for n in near if isinstance(n, int)}
+        near = {n for n in near if isinstance(n, tuple) and n[0] == "v"}
+    return reaching(_USED_AS_NAME), upper
+
+
+def _graph(f: _File, calls: dict[int, str], variables: dict[int, str], returned: dict[str, set[int]]) -> dict[object, set]:
+    """Düğüm -> ona akan düğümler.
+
+    Düğümler: metin sırası, ("v", değişken), ("a", işlev, argüman), ("r", işlevin sonucu) ve _USED_AS_NAME.
+    """
+    sources: dict[object, set] = defaultdict(set)  # düğüm -> ona akan düğümler
+    data, unpack, base = f.data, struct.unpack_from, f.chunks["CODE"][0]
+    for entry in f.u32s(base + 4, f.u32(base)):
+        name_at, length, _, _, rel, inner = unpack("<IIHHiI", data, entry)
+        if inner:
+            continue
+        script = f.raw(name_at).decode("utf-8", "replace").removeprefix("gml_Script_").removeprefix("gml_GlobalScript_")
+        at = entry + 12 + rel
+        end = at + length
+        stack: list[frozenset] = []
+
+        def pop() -> frozenset:
+            return stack.pop() if stack else frozenset()
+
+        while at < end:
+            word = unpack("<I", data, at)[0]
+            op, kind = word >> 24, word >> 16 & 15
+            here, at = at, at + 4
+            if op in _PUSH:
+                at += _PUSH_SIZE.get(kind, 0)
+                node: object = None
+                if kind == 6:
+                    node = f.u32(here + 4)
+                elif kind == 5:
+                    name = variables.get(here, "?")
+                    reference = data[here + 7] & 0xF8
+                    for _ in range({0x00: 2, 0x80: 0, 0xA0: 0}.get(reference, 1)):  # dizi: sıra ve sahip
+                        pop()
+                    if re.fullmatch(r"argument\d+", name):
+                        node = ("a", script, int(name[8:]))
+                    elif name != "?":
+                        node = ("v", name)
+                stack.append(frozenset() if node is None else frozenset([node]))
+            elif op == _POP:
+                if kind == 15:
+                    continue
+                at += 4
+                name = variables.get(here, "?")
+                skip = {0x00: 2, 0x80: 0, 0xA0: 0}.get(data[here + 7] & 0xF8, 1)
+                value = pop() if kind == 2 else frozenset()
+                for _ in range(skip):
+                    pop()
+                if kind != 2:
+                    value = pop()
+                if name != "?":
+                    sources["v", name] |= value
+            elif op == _CALL:
+                at += 4
+                name = calls.get(here, "?").removeprefix("gml_Script_")
+                result: frozenset = frozenset([("r", name)])
+                for arg in range(word & 0xFFFF):
+                    value = pop()
+                    sources["a", name, arg] |= value
+                    if arg < len(_NAME_CALLS) and _NAME_CALLS[arg].match(name):
+                        sources[_USED_AS_NAME] |= value
+                    if name == "string_upper":
+                        sources["r", name] |= value
+                    if _SAME_TEXT.match(name) or arg in returned[name]:
+                        result |= value
+                stack.append(result)
+            elif op == _CMP:
+                a, b = pop(), pop()
+                if any(n[0] == "r" and _GIVES_NAME.match(n[1]) for n in a | b if isinstance(n, tuple)):
+                    sources[_USED_AS_NAME] |= a | b
+                stack.append(frozenset())
+            elif 0x08 <= op <= 0x14 and op not in (0x11, 0x12):
+                a, b = pop(), pop()
+                stack.append(a | b if op == 0x0C else frozenset())
+            elif op == 0x86:  # dup
+                count = (word & 0xFF) + 1
+                stack += stack[-count:]
+            elif op == 0x9C:  # return
+                sources["r", script] |= {n for n in pop() if not (isinstance(n, tuple) and n[:2] == ("a", script) and n[2] in returned[script])}
+            elif op in (0x9E, 0xB7, 0xB8, 0xBA):
+                pop()
+            elif op == _BREAK and kind == 2:
+                at += 4
+
+    return sources
+
+
 def _foreign(text: str) -> bool:
     if len(_ENGLISH_WORDS.findall(text)) > len(_FOREIGN_WORDS.findall(text)):
         return False
@@ -210,6 +359,7 @@ def _balance(words: list[str], lines: int) -> list[str]:
 
 def _wanted(f: _File) -> dict[int, str]:
     uses = _uses(f)
+    names, _ = _flows(f)
     texts: dict[int, str] = {}
     for i in uses:
         if i >= len(f.pointers):
@@ -240,7 +390,8 @@ def _wanted(f: _File) -> dict[int, str]:
         calls = {u for u in how if isinstance(u, tuple)}
         flat = _flat(text, f.hashes)
         if (
-            "cmp" in how  # kod bu yazıyla karşılaştırma yapıyor, değişirse oyun bozulur
+            i in names
+            or "cmp" in how  # kod bu yazıyla karşılaştırma yapıyor, değişirse oyun bozulur
             or any(_KEY_CALLS.match(name) for name, _ in calls)
             or (calls and calls <= foreign_args)
             or _foreign(flat)
@@ -300,6 +451,11 @@ def _apply(f: _File, tr: dict[str, str]) -> bytes:
         raise FormatError("Bu GameMaker sürümünün dosya düzeni desteklenmiyor")
 
     texts = {int(k): _wrap(f.raw(f.pointers[int(k)] + 4).decode("utf-8"), v, f.hashes) for k, v in tr.items()}
+    for i in _flows(f)[1] & texts.keys():
+        source = f.raw(f.pointers[i] + 4).decode("utf-8")
+        if texts[i] != source and _LABEL.fullmatch(source):  # değişmeyen yazı özel addır: "Natalie"
+            # oyun "lobi"yi "LOBI" yapar; Türkçe büyük harfi önceden yaz
+            texts[i] = texts[i].replace("i", "İ").upper()
     fonts = gmfont.extend(data, f.chunks, set("".join(texts.values())))
     out = bytearray(data[:end])
     for i, text in texts.items():

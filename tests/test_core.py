@@ -402,3 +402,11 @@ def test_patch_reuses_scan_but_notices_changed_file(tmp_path, monkeypatch):
     assert len(reads) == 1
     file.write_text('{"a": "Two long days"}')
     assert [u.text for u in formats.extract("en.json", file, file)] == ["Two long days"]
+
+
+def test_percent_may_move_before_the_number():
+    assert protect.is_safe("90% of my hard drive", "Diskimin %90'ı")
+    assert protect.is_safe("100% complete", "%100 tamamlandı")
+    assert not protect.is_safe("90% of %1", "%90 dolu")
+    assert not protect.is_safe("%1 is 5% off", "5% indirim")
+    assert not protect.is_safe("5% off", "%50 indirim")
