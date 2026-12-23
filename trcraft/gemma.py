@@ -22,7 +22,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import local
-from .local import _MARK, ModelError, Pack, _is_garbage, _ready_made, _upper
+from .local import _MARK, ModelError, Pack, _is_garbage, _ready_made, _sentences, _upper
 
 PROMPT = """You translate video game text from English to Turkish for a professional localization studio.
 The user sends numbered lines from the same game, in the order they appear in its files. Neighbouring lines are context.
@@ -37,6 +37,7 @@ engine room = makine dairesi, crew quarters = mürettebat kamaraları, ammo = ce
 _CONTEXT = 8192  # aynı anda sorulan bütün istekler bunu paylaşır
 TOGETHER = 4  # aynı anda sorulan istek
 _LONGEST = 6000  # harf; daha uzun tek satırı küçük model cümle cümle çevirir
+_PIECE = 200  # harf; uzun satır cümle sonlarından bu boyda numaralı parçalara bölünür, tek parça sorulunca model cümle atlıyor
 _START = 900.0  # yavaş diskten 7 GB okumak dakikalar sürebilir (sn)
 _ANSWER = 1800.0
 _FAILED = "Güçlü yerel modeli açamadım."
@@ -88,8 +89,20 @@ def _bad(source: str, done: str) -> bool:
     return (
         sorted(_MARK.findall(source)) != sorted(_MARK.findall(done))
         or _is_garbage(source, done)
+        or (len(source) > 80 and len(done) < 0.45 * len(source))  # cümle atlamış (ölçülen en kısa doğru çeviri: 0,6)
         or bool(_FOREIGN.search(done) and not _FOREIGN.search(source))
     )
+
+
+def _pieces(line: str) -> list[str]:
+    """Birleşince satırın aynısı; her parça sonundaki boşluğuyla."""
+    pieces, parts = [""], _sentences(line)
+    for n in range(0, len(parts), 2):
+        sentence = "".join(parts[n : n + 2])
+        if pieces[-1] and len(pieces[-1]) + len(sentence) > _PIECE:
+            pieces.append("")
+        pieces[-1] += sentence
+    return pieces
 
 
 class Gemma:
@@ -262,15 +275,22 @@ class Gemma:
         out: list[str | None] = [_ready_made(t) for t in texts]
         todo = [i for i, done in enumerate(out) if done is None and len(texts[i]) <= _LONGEST and "\n" not in texts[i]]
         if todo:
-            lines = [texts[i].strip() for i in todo]
-            for i, line, done in zip(todo, lines, self._lines(lines), strict=True):
-                # Bozuk satır ya da olduğu gibi bırakılmış cümle: bir kez tek başına sorulur
-                if _bad(line, done) or (done == line and len(line.split()) > 2):
-                    done = self._lines([line])[0]
-                if not _bad(line, done):
+            split = [_pieces(texts[i].strip()) for i in todo]
+            answers = iter(self._lines([p.strip() for pieces in split for p in pieces]))
+            for i, pieces in zip(todo, split, strict=True):
+                whole = ""
+                for piece, done in zip(pieces, [next(answers) for _ in pieces], strict=True):
+                    line = piece.strip()
+                    # Bozuk satır ya da olduğu gibi bırakılmış cümle: bir kez tek başına sorulur
+                    if _bad(line, done) or (done == line and len(line.split()) > 2):
+                        done = self._lines([line])[0]
+                    if _bad(line, done):
+                        break
+                    whole += done + piece[len(line) :]
+                else:
                     text = texts[i]
                     lead, tail = text[: len(text) - len(text.lstrip())], text[len(text.rstrip()) :]
-                    out[i] = lead + (_upper(done) if _MARK.sub("", line).isupper() else done) + tail
+                    out[i] = lead + (_upper(whole) if _MARK.sub("", text).isupper() else whole) + tail
         left = [i for i, done in enumerate(out) if done is None]
         if left:
             with self._quick_lock:

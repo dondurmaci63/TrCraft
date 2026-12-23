@@ -90,6 +90,8 @@ def zorla(boy):
         out = t.translate(texts)
         say(f"{label}: {time.monotonic() - start:.1f} sn, notlar {t.notes}, istekler {statuses}, küçük modele giden {len(quick)}: {[len(q) for q in quick]}")
         for a, b in zip(texts, out):
+            if len(a) > 200:
+                say("UZUN", len(a), len(b or ""), "||", a, "=>", b)
             say("   ", len(a), a[:150], "=>", len(b or ""), (b or "YOK")[:150], "...", (b or "")[-60:])
         t.close()
         statuses.clear(), quick.clear()

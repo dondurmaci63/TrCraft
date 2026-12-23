@@ -67,6 +67,26 @@ def test_bad_line_is_asked_alone_then_goes_to_small_model(make):
     assert g.translate(["Take {0}", "Lost {0}", "Good morning", "Bye now"]) == ["Al {0}", "KLost {0}", "KGood morning", "<Bye now>"]
 
 
+def test_long_line_is_asked_in_numbered_pieces(make):
+    words = [f"This is sentence number {n} of a very long story." for n in range(20)]
+    asked, g = [], make()
+    real = g._ask
+    g._ask = lambda lines, first=1: asked.append(lines) or real(lines, first)
+    text = " " + "  ".join(words) + "\t"
+    out = g.translate([text, "Bye now"])
+    assert out[0].replace("<", "").replace(">", "") == text and out[1] == "<Bye now>"
+    pieces = asked[-1][:-1]
+    assert len(pieces) == 5 and all(len(p) <= gemma._PIECE for p in pieces) and g._quick is None
+
+
+def test_skipped_sentences_are_noticed(make):
+    text = "The king is dead. No one has claimed the throne. The guards have left. Follow the light, it will lead you home."
+    g = make(answers={text: ["Kral öldü.", "Kral öldü. Taht boş. Muhafızlar gitti. Işığı izle, seni eve götürür."]})
+    assert g.translate([text, "Bye now"])[0].endswith("götürür.")
+    g = make(answers={text: "Kral öldü."})
+    assert g.translate([text]) == ["K" + text]
+
+
 def test_multiline_goes_to_small_model(make):
     g = make()
     assert g.translate(["One\nTwo", "Three"]) == ["KOne\nTwo", "<Three>"]
