@@ -10,6 +10,7 @@ Paket yoksa ya da üretim olmazsa o nesneler atlanır.
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import importlib
 import os
@@ -17,6 +18,7 @@ import re
 from pathlib import Path
 
 import UnityPy
+from fsspec.implementations.local import LocalFileSystem
 from UnityPy.environment import Environment
 from UnityPy.files import SerializedFile
 
@@ -31,18 +33,41 @@ def _plain():
     return importlib.import_module("trcraft.formats.plain")
 
 
-def _load(source, path: str | None = None):
+class _Disk(LocalFileSystem):
+    """UnityPy açtığı dosyaları kapatmaz; Windows açık dosyanın üstüne yazdırmaz. Açılanlar burada tutulur."""
+
+    cachable = False
+
+    def __init__(self):
+        super().__init__()
+        self.opened = []
+
+    def open(self, *args, **kwargs):
+        file = super().open(*args, **kwargs)
+        self.opened.append(file)
+        return file
+
+
+@contextlib.contextmanager
+def _opened(source, path: str):
+    """_load gibi; çıkarken oyunun açılan bütün dosyalarını kapatır."""
+    disk = _Disk()
+    try:
+        yield _load(source, path, disk)
+    finally:
+        for file in disk.opened:
+            file.close()
+
+
+def _load(source, path: str | None = None, disk: _Disk | None = None):
     """(env, ana dosya, SerializedFile listesi). path verilirse yan dosyalar onun klasöründen bulunur."""
     try:
-        if source is None:
-            env = UnityPy.load(path)
-            main = env.file  # bağımlılıklar sonradan env.files'a eklenebilir; ana dosyayı şimdi al
-        elif path is None:
+        if path is None:
             env = UnityPy.load(source)
-            main = env.file
+            main = env.file  # bağımlılıklar sonradan env.files'a eklenebilir; ana dosyayı şimdi al
         else:
-            env = Environment(path=os.path.dirname(path) or os.curdir)
-            main = env.load_file(source, name=os.path.basename(path))
+            env = Environment(fs=disk, path=os.path.dirname(path) or os.curdir)
+            main = env.load_file(path if source is None else source, name=os.path.basename(path))
         found = list(_serialized(main))
     except Exception as exc:  # UnityPy bozuk girdide her tür hatayı verebiliyor
         raise FormatError(f"Unity dosyası okunamadı: {exc}") from exc
@@ -292,16 +317,16 @@ def _check_path(path, exists: bool = True) -> str:
 
 def extract_path(path, source: bytes | None = None) -> list[Unit]:
     """source: apply_path ile aynı; yamalı oyunda özgün metinler yedekten okunur."""
-    _env, _main, files = _load(source, _check_path(path, exists=source is None))
-    return _walk(files)
+    with _opened(source, _check_path(path, exists=source is None)) as (_env, _main, files):
+        return _walk(files)
 
 
 def apply_path(path, tr: dict[str, str], source: bytes | None = None) -> bytes:
     """source verilirse içerik oradan (yedekten) gelir; yan dosyalar yine path'in klasöründen."""
     path = _check_path(path, exists=source is None)
-    _env, main, files = _load(source, path)
-    _walk(files, tr)
-    out = _save(main, files)
+    with _opened(source, path) as (_env, main, files):
+        _walk(files, tr)
+        out = _save(main, files)
     if out is not None:
         return out
     return Path(path).read_bytes() if source is None else source

@@ -1,5 +1,7 @@
 """Sentetik SerializedFile / UnityFS dosyalarıyla, gerçek UnityPy üzerinden testler."""
 
+import gc
+import os
 import struct
 
 import lz4.block
@@ -286,6 +288,31 @@ def test_release_build_uses_generator(tmp_path, monkeypatch):
     path.unlink()
     assert [u.text for u in unity.extract_path(path, original)] == ["Play a"]
     assert unity.apply_path(path, {"1/0": TR}, original) == out
+
+
+def test_game_files_are_closed_right_away(tmp_path, monkeypatch):
+    """Windows açık dosyanın üstüne yazdırmaz; kapanış çöp toplayıcıya bırakılamaz."""
+    path, spec = release_game(tmp_path)
+    broken = path.with_name("broken.assets")
+    broken.write_bytes(path.read_bytes()[:60])
+    monkeypatch.setattr(unity, "_generator", lambda *args: FakeGenerator(spec))
+    opened, real = [], unity._Disk.open
+    monkeypatch.setattr(unity._Disk, "open", lambda *a, **k: opened.append(real(*a, **k)) or opened[-1])
+    gc.disable()
+    try:
+        original = path.read_bytes()
+        assert unity.extract_path(path)
+        out = unity.apply_path(path, {"1/0": TR})
+        assert out != original and unity.apply_path(path, {"1/0": TR}, original) == out
+        with pytest.raises(FormatError):
+            unity.extract_path(broken)
+        assert {os.path.basename(f.name) for f in opened} == {
+            "resources.assets", "globalgamemanagers.assets", "broken.assets"}  # fmt: skip
+        assert all(f.closed for f in opened)
+        for file in (path, path.with_name("globalgamemanagers.assets"), broken):
+            os.replace(file, file.with_suffix(".new"))  # Windows'ta açık dosyada hata verir
+    finally:
+        gc.enable()
 
 
 def test_release_build_without_usable_dll_is_skipped(tmp_path):
