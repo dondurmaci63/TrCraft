@@ -17,7 +17,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
-from . import __version__, engine, local, risk, scan, shortcut, update
+from . import __version__, engine, formats, local, risk, scan, shortcut, update
 from .backup import Backup, BackupError
 from .corrections import Corrections
 from .translate import Cancelled, TranslateError, Translator
@@ -359,7 +359,11 @@ class App(ctk.CTk):
 
     def _scanned(self, backup: Backup, found: scan.ScanResult) -> None:
         self.backup, self.found = backup, found
-        self.checks = {f.rel: ctk.BooleanVar(value=f.sure) for f in found.files}
+        # Elle seçilip yamalanan dosya, uygulama yeniden açılınca da seçili gelsin.
+        done = backup.files
+        self.checks = {
+            f.rel: ctk.BooleanVar(value=f.sure or f.rel in done or formats.sidecar(f.rel) in done) for f in found.files
+        }
         for w in self.details.winfo_children():
             w.destroy()
         self._ready()
@@ -450,7 +454,7 @@ class App(ctk.CTk):
             return
         if not self._game_closed():
             return
-        stuck = risk.blocked([backup.target(rel) for rel in rels])
+        stuck = risk.blocked([backup.target(formats.sidecar(rel) or rel) for rel in rels])
         if stuck:
             text = (
                 f"{stuck.name} dosyasına yazamıyorum, o yüzden hiçbir şeye dokunmadım. Oyunu kapat; dosya salt okunursa "
@@ -600,14 +604,21 @@ class App(ctk.CTk):
         exe = update.installed_exe()
         if not exe:
             return
+
+        def say(text: str, color: str) -> None:
+            if self.games:  # kısayol sorusunun düğmeleri bu yazının altında kalmasın
+                self._show(text, color)
+            else:
+                self.status.configure(text=text, text_color=color)
+
         if note in (update.UPDATED, update.FAILED):
             threading.Thread(target=update.clean, args=(exe, self.data / "guncelleme"), daemon=True).start()
         if note == update.UPDATED:
-            self.status.configure(text=f"TrCraft {__version__} sürümüne güncellendi. Soldan oyununu seç.", text_color=GREEN)
+            say(f"TrCraft {__version__} sürümüne güncellendi. Soldan oyununu seç.", GREEN)
             return
         if note == update.FAILED:
             text = "Güncelleme kurulamadı, eski sürümle devam ediyorsun. Açık başka TrCraft penceresi varsa kapatıp tekrar dene."
-            self.status.configure(text=text, text_color=YELLOW)
+            say(text, YELLOW)
 
         def look() -> None:
             try:
@@ -719,14 +730,15 @@ class App(ctk.CTk):
                     delete.pack(anchor="w")
 
         def save() -> None:
-            self.settings.service, self.settings.deepl_key = picked(), key.get().strip()
-            if self.settings.service == "deepl" and not self.settings.deepl_key:
+            service, typed = picked(), key.get().strip()
+            if service == "deepl" and not typed:
                 about.configure(text="DeepL için anahtarını yapıştırman gerekiyor. Anahtarın yoksa Google'ı ya da Yerel'i seçebilirsin.")
                 key.focus_set()
                 return
+            self.settings.service, self.settings.deepl_key = service, typed
             self.settings.save()
             w.destroy()
-            if self.settings.service == "local" and not self.busy and not local.ready(self.model):
+            if service == "local" and not self.busy and not local.ready(self.model):
                 self._get_model()
 
         describe()

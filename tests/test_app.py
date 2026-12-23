@@ -4,6 +4,7 @@ import json
 import os
 import time
 import tkinter
+from dataclasses import replace
 from pathlib import Path
 from tkinter import ttk
 
@@ -46,8 +47,8 @@ class Bench:
         monkeypatch.setattr(risk, "running", lambda _d: "")
         self.app: ui.App | None = None
 
-    def open(self) -> ui.App:
-        self.app = ui.App(self.data, [scan.Game("Deneme", self.dir, "Steam"), scan.Game("Işık", self.dir / "yok", "Steam")])
+    def open(self, note: str = "") -> ui.App:
+        self.app = ui.App(self.data, [scan.Game("Deneme", self.dir, "Steam"), scan.Game("Işık", self.dir / "yok", "Steam")], note)
         self.app.report_callback_exception = self._fail
         self.errors: list[BaseException] = []
         return self.app
@@ -260,6 +261,7 @@ def test_settings(bench):
     find(choice, ui.ctk.CTkButton, "DeepL").invoke()
     save.invoke()  # anahtarsız DeepL kaydedilmez
     assert w.winfo_exists()
+    assert bench.app.settings.service != "deepl"  # pencere X ile kapatılırsa eski seçim kalsın
     find(w, ui.ctk.CTkEntry).insert(0, "gizli:fx")
     save.invoke()
     assert ui.Settings.load(bench.data / "ayarlar.json").engine == "deepl"
@@ -286,6 +288,38 @@ def test_first_launch_offers_shortcut_once(bench, tmp_path):
     bench.app.destroy()
     bench.open()
     assert "kısayol" not in bench.status
+
+
+@pytest.mark.parametrize("note", [update.UPDATED, update.FAILED])
+def test_update_note_hides_shortcut_question(bench, tmp_path, note):
+    bench.patch.setattr(update, "installed_exe", lambda: tmp_path / "TrCraft.exe")
+    bench.patch.setattr(update, "newer", lambda: None)
+    bench.patch.setattr(update, "clean", lambda *_a: None)
+    bench.patch.setattr(shortcut, "exists", lambda: False)
+    bench.open(note)
+    bench.app.update()
+    assert "ncelle" in bench.status and not bench.app.primary.winfo_ismapped() and not bench.app.second.winfo_ismapped()
+
+
+def test_hand_picked_file_stays_picked_after_reopen(bench):
+    real = scan.find_text_files
+
+    def unsure(*a, **k):
+        found = real(*a, **k)
+        found.files = [replace(f, sure=False) for f in found.files]
+        return found
+
+    bench.patch.setattr(scan, "find_text_files", unsure)
+    bench.open()
+    bench.select()
+    assert not bench.app._chosen()
+    for box in bench.app.checks.values():
+        box.set(True)
+    bench.translate()
+    bench.app.destroy()
+    bench.open()
+    bench.select()
+    assert bench.app._chosen() == ["en.json"]
 
 
 def test_search_hides_rows(bench):
