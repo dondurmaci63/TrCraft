@@ -10,11 +10,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {ad: tg4, ara: translategemma-4b-it-GGUF, dosya: "4b-it[.-]Q4_K_M.gguf$"}
-          - {ad: tg12, ara: translategemma-12b-it-GGUF, dosya: "12b-it[.-]Q4_K_M.gguf$"}
-          - {ad: hy2, ara: Hy-MT2-1.8B-GGUF, dosya: "Q4_K_M.gguf$"}
-          - {ad: hy7, ara: Hy-MT2-7B-GGUF, dosya: "Q4_K_M.gguf$"}
           - {ad: g4e4b, ara: gemma-4-E4B-it-GGUF, dosya: "Q4_K_M.gguf$"}
+          - {ad: g4e2b, ara: gemma-4-E2B-it-GGUF, dosya: "Q4_K_M.gguf$"}
+          - {ad: hy7, ara: Hy-MT2-7B-GGUF, dosya: "Q4_K_M.gguf$"}
+          - {ad: g4b12, ara: gemma-4-12B-it-GGUF, dosya: "Q4_K_M.gguf$"}
     steps:
       - uses: actions/checkout@v7
       - env:

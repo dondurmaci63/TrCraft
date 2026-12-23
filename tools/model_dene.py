@@ -61,8 +61,20 @@ GAME = (
 )
 
 
-def ask(prompt: str) -> str:
-    body = {"messages": [{"role": "user", "content": prompt}], "temperature": 0, "max_tokens": 200,
+BATCH = """You translate video game text from English to Turkish for a professional localization studio.
+The user sends numbered lines from the same game, in the order they appear in its files. Neighbouring lines are context.
+Rules:
+- Reply with the same numbers, one line each, translation only.
+- Write what a Turkish player would naturally say. Translate the meaning of idioms and jokes, never word for word.
+- Address the player as "sen", never "siz".
+- Keep marks like {0} exactly as they are, each once.
+- Keep ALL CAPS lines in capitals (Turkish İ/I), keep menu items short.
+- Usual terms: level = bölüm, checkpoint = kontrol noktası, save = kayıt, controller = oyun kolu, engine room = makine dairesi, ammo = cephane, bridge on a ship = kaptan köşkü."""
+
+
+def ask(prompt: str, system: str = "", limit: int = 200) -> str:
+    body = {"messages": ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}],
+            "temperature": 0, "max_tokens": limit,
             "chat_template_kwargs": {"enable_thinking": False}}  # fmt: skip
     request = urllib.request.Request(
         "http://127.0.0.1:8080/v1/chat/completions", json.dumps(body).encode(), {"Content-Type": "application/json"}
@@ -73,7 +85,7 @@ def ask(prompt: str) -> str:
 
 def main() -> None:
     server, model = sys.argv[1:]
-    process = subprocess.Popen([server, "-m", model, "-c", "2048", "-np", "1", "--port", "8080", "--jinja"],
+    process = subprocess.Popen([server, "-m", model, "-c", "4096", "--cache-ram", "0", "-np", "1", "--port", "8080", "--jinja"],
                                stdout=subprocess.DEVNULL, stderr=open("sunucu.txt", "w"))  # fmt: skip
     try:
         for _ in range(300):
@@ -84,12 +96,13 @@ def main() -> None:
                 if process.poll() is not None:
                     raise SystemExit(open("sunucu.txt").read()[-3000:])
                 time.sleep(1)
-        for name, head in (("RESMI", OFFICIAL), ("OYUN", GAME)):
+        for size in (10, 20):
             start = time.time()
-            for n, text in enumerate(TEXTS, 1):
-                out = ask(f"{head}\nPlease translate the following English text into Turkish:\n\n\n{text}")
-                print(f"@@{name} {n}|{out!r}", flush=True)
-            print(f"@@{name} SURE {time.time() - start:.0f} sn", flush=True)
+            for i in range(0, len(TEXTS), size):
+                lines = "\n".join(f"{n}. {t}" for n, t in enumerate(TEXTS[i : i + size], i + 1))
+                for line in ask(lines, BATCH, 1500).splitlines():
+                    print(f"@@TOPLU{size} {line}", flush=True)
+            print(f"@@TOPLU{size} SURE {time.time() - start:.0f} sn", flush=True)
         rss = subprocess.run(["ps", "-o", "rss=", "-p", str(process.pid)], capture_output=True, text=True).stdout
         print(f"@@BELLEK {int(rss) // 1024} MB")
     finally:
