@@ -18,9 +18,10 @@ jobs:
           cache: pip
       - run: pip install -r requirements.txt pytest pyinstaller==6.22.3
       - run: python -m pytest -q
+      # --onedir: tek dosya her açılışta kendini geçici klasöre açıyor (ölçüm: 2-7 sn yerine 0,5 sn)
       - name: Paketle
         run: >
-          pyinstaller --noconfirm --onefile --windowed --name TrCraft --paths .
+          pyinstaller --noconfirm --onedir --windowed --name TrCraft --paths .
           --collect-all UnityPy --collect-all TypeTreeGeneratorAPI --collect-all customtkinter
           --collect-submodules trcraft
           --exclude-module fmod_toolkit --exclude-module pyfmodex
@@ -28,29 +29,13 @@ jobs:
       - name: Parçaları denetle
         shell: pwsh
         run: |
-          $p = Start-Process dist/TrCraft.exe --check -PassThru
+          $p = Start-Process dist/TrCraft/TrCraft.exe --check -PassThru
           if (-not $p.WaitForExit(120000)) { $p.Kill($true); throw "Denetim bitmedi (hata penceresi açık kalmış olabilir)" }
           if ($p.ExitCode -ne 0) { throw "Denetim başarısız: $($p.ExitCode)" }
-      - name: Açılış süresini ölç (tek dosya / klasör)
-        shell: pwsh
-        continue-on-error: true
-        run: |
-          pyinstaller --noconfirm --onedir --windowed --name TrCraft --paths . --distpath klasor --workpath build2 --specpath build2 --collect-all UnityPy --collect-all TypeTreeGeneratorAPI --collect-all customtkinter --collect-submodules trcraft --exclude-module fmod_toolkit --exclude-module pyfmodex trcraft/__main__.py 2>$null
-          foreach ($exe in "dist/TrCraft.exe", "klasor/TrCraft/TrCraft.exe") {
-            foreach ($n in 1..4) {
-              $t = [Diagnostics.Stopwatch]::StartNew()
-              Start-Process $exe
-              while (-not (Get-Process TrCraft -ErrorAction SilentlyContinue | Where-Object MainWindowTitle) -and $t.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 50 }
-              "SURE $exe $n $([math]::Round($t.Elapsed.TotalSeconds, 2)) sn"
-              Stop-Process -Name TrCraft -Force
-              Start-Sleep 2
-            }
-          }
-          "BOYUT $((Get-ChildItem klasor -Recurse | Measure-Object Length -Sum).Sum)"
       - name: Aç ve ekran görüntüsü al
         shell: pwsh
         run: |
-          $p = Start-Process dist/TrCraft.exe -PassThru
+          $p = Start-Process dist/TrCraft/TrCraft.exe -PassThru
           Start-Sleep 25
           if ($p.HasExited) { throw "Uygulama kapandı: $($p.ExitCode)" }
           python -c "from PIL import ImageGrab; ImageGrab.grab().save('ekran.png')"
@@ -60,7 +45,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: TrCraft
-          path: dist/TrCraft.exe
+          path: dist/TrCraft
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
         if: always()
