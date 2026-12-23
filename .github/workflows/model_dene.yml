@@ -21,10 +21,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -x
-          gh release view -R ggml-org/llama.cpp --json tagName,assets --jq '.tagName,.assets[].name' | tee a.txt
-          gh release list -R ggml-org/llama.cpp -L 5
-          gh release download -R ggml-org/llama.cpp -p '*bin-ubuntu-x64.tar.gz' -O l.tgz && mkdir l && tar xf l.tgz -C l
-          find l -maxdepth 3 | head -60; ls -la l.tgz
+          gh release view b13660 -R ggml-org/llama.cpp --json assets --jq '.assets[]|.name+" "+(.size|tostring)'
+          gh release download b13660 -R ggml-org/llama.cpp -p '*bin-ubuntu-x64.tar.gz' -O l.tgz
+          mkdir l && tar xf l.tgz -C l
           test -n "$(find l -name llama-server)"
           python3 - "${{ matrix.ara }}" "${{ matrix.dosya }}" <<'P' > adres.txt
           import json, re, sys, urllib.request
