@@ -268,6 +268,33 @@ def test_local_download_can_be_cancelled(bench):
     assert "oyununu seç" in bench.status
 
 
+def test_fast_download_does_not_freeze_window(bench):
+    """Hızlı indirmede ilerleme, çizilebileceğinden sık gelir; pencere yine de Vazgeç'e yanıt vermeli."""
+    pressed = []
+
+    def download(_folder, progress, cancel):
+        end = time.monotonic() + 8
+        while not cancel.is_set():
+            for _ in range(200):
+                progress(0.42)
+            time.sleep(0.001)
+            assert time.monotonic() < end, "pencere dondu"
+        raise local.Stopped
+
+    def press():
+        pressed.append(bench.status)
+        bench.app.primary.invoke()
+
+    bench.patch.setattr(local, "download", download)
+    bench.open()
+    bench.app._get_model()
+    bench.app.after(500, press)
+    bench.until(lambda: not bench.app.busy)
+    assert pressed and "%42" in pressed[0]
+    assert "durdurdun" in bench.status
+    assert bench.app._events.qsize() <= 1
+
+
 def test_settings(bench):
     bench.open()
     bench.app._open_settings()

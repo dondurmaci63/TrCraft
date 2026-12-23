@@ -115,6 +115,8 @@ class App(ctk.CTk):
         self.cancel = threading.Event()
         self.checks: dict[str, ctk.BooleanVar] = {}
         self._events: queue.Queue[Callable[[], None]] = queue.Queue()
+        self._latest: Callable[[], None] = lambda: None  # son ilerleme çizimi
+        self._drawing = False  # çizim sırada bekliyor
         self._rows: dict[str, ctk.CTkButton] = {}
 
         self.title("TrCraft")
@@ -314,15 +316,25 @@ class App(ctk.CTk):
     # --- arka plan işleri ---
 
     def _pump(self) -> None:
-        try:
-            while True:
-                self._events.get_nowait()()
-        except queue.Empty:
-            pass
+        # Yalnız şu an bekleyenler: çalışırken yenileri eklenir, hepsini beklersek pencere donar.
+        for _ in range(self._events.qsize()):
+            self._events.get_nowait()()
         if self.closing and not self.busy:
             self.destroy()
             return
         self.after(50, self._pump)
+
+    def _draw(self, draw: Callable[[], None]) -> None:
+        """İlerlemeyi arayüzde çizer. Hızlı indirmede saniyede binlerce kez çağrılır; sırada hep yalnız sonuncusu bekler."""
+
+        def run() -> None:
+            self._drawing = False  # önce bu: arada gelen çizim ya şimdi görülür ya yeniden sıraya girer
+            self._latest()
+
+        self._latest = draw
+        if not self._drawing:
+            self._drawing = True
+            self._events.put(run)
 
     def _run(self, work: Callable[[], Callable[[], None]], failed: Callable[[str], None]) -> None:
         """`work` ayrı iş parçacığında çalışır, döndürdüğü fonksiyon arayüzde çağrılır."""
@@ -363,7 +375,7 @@ class App(ctk.CTk):
             return self.cancel is cancel
 
         def progress(f: float, _name: str) -> None:
-            self._events.put(lambda: self.bar.set(f) if current() and self.found is None else None)
+            self._draw(lambda: self.bar.set(f) if current() and self.found is None else None)
 
         def work() -> Callable[[], None]:
             backup = Backup(self.data / "yedek", game.path)
@@ -511,7 +523,7 @@ class App(ctk.CTk):
                     self.bar.set(f)
                     self.status.configure(text=stage)
 
-            self._events.put(draw)
+            self._draw(draw)
 
         def work() -> Callable[[], None]:
             db = self.data / "ceviri.db"
@@ -598,7 +610,7 @@ class App(ctk.CTk):
                     self.bar.set(f)
                     self.status.configure(text=f"{label}  %{int(f * 100)}")
 
-            self._events.put(draw)
+            self._draw(draw)
 
         def finished(text: str, color: str) -> None:
             self.busy = False
