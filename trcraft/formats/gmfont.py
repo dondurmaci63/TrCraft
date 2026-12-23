@@ -96,7 +96,10 @@ def _texture_entries(data: bytes, base: int) -> tuple[int, list[int]]:
     """(girdi boyu, PNG adresleri). Doku düzeni tanınmıyorsa ValueError."""
     count = _u32s(data, base)[0]
     entries = _u32s(data, base + 4, count)
-    size = entries[1] - entries[0] if count > 1 else 8
+    if count > 1:
+        size = entries[1] - entries[0]
+    else:
+        size = next((n for n in (8, 12) if data[(p := _u32s(data, entries[0] + n - 4)[0]) : p + 8] == _PNG), 0)
     if size not in (8, 12):
         raise ValueError("doku kaydı")
     images = [_u32s(data, e + size - 4)[0] for e in entries]
@@ -395,21 +398,46 @@ def textures(data: bytes, base: int, size: int, new: int, pages: list[bytes]) ->
     return bytes(body)
 
 
+def _image_slots(data: bytes, base: int, size: int) -> list[int | None]:
+    """Her doku kaydında resim adresinin durduğu yer; resmi dosya dışında tutulan dokuda None."""
+    count = _u32s(data, base)[0]
+    entries = _u32s(data, base + 4, count)
+    if not count:
+        return []
+    length = entries[1] - entries[0] if count > 1 else min(28, base + size - entries[0])
+    slots: list[int | None] = []
+    for e in entries:
+        inside = [at for at in range(e, e + length - 3, 4) if base <= _u32s(data, at)[0] < base + size]
+        images = [at for at in inside if data[(p := _u32s(data, at)[0]) : p + 8] == _PNG or data[p : p + 4] in (b"2zoq", b"fioq")]
+        if inside and not images:
+            raise FormatError("Bu GameMaker sürümünün doku düzeni desteklenmiyor")
+        # Tek dokuda kaydın boyu bilinmez, ilk adres onundur; ötekilerde adres son alandır.
+        slots.append((images[0] if count == 1 else images[-1]) if images else None)
+    return slots
+
+
+def same_images(data: bytes, chunk: tuple[int, int], patched: bytes, new_chunk: tuple[int, int]) -> bool:
+    """Eski dokuların hepsi yamalı dosyada aynı resmi mi gösteriyor?"""
+    old, new = _image_slots(data, *chunk), _image_slots(patched, *new_chunk)
+    if len(new) < len(old):
+        return False
+    for a, b in zip(old, new):
+        if (a is None) != (b is None):
+            return False
+        if a is not None:
+            p, q = _u32s(data, a)[0], _u32s(patched, b)[0]
+            if data[p : p + 64] != patched[q : q + 64]:
+                return False
+    return True
+
+
 def _moved(data: bytes, base: int, size: int, new: int) -> bytes:
     """İçeriği aynen taşır; yalnızca adresleri kaydırır."""
     delta = new - base
     body = bytearray(data[base : base + size])
     count = _u32s(data, base)[0]
-    entries = _u32s(data, base + 4, count)
-    struct.pack_into(f"<{count}I", body, 4, *(e + delta for e in entries))
-    for i, e in enumerate(entries):
-        end = entries[i + 1] if i + 1 < count else e + (entries[1] - entries[0] if count > 1 else 8)
-        for at in range(end - 4, e - 1, -4):  # resim adresi kaydın son alanıdır
-            p = _u32s(data, at)[0]
-            if base <= p < base + size and (data[p : p + 8] == _PNG or data[p : p + 4] in (b"2zoq", b"fioq")):
-                struct.pack_into("<I", body, at - base, p + delta)
-                break
-        else:
-            if _u32s(data, end - 4)[0]:
-                raise FormatError("Bu GameMaker sürümünün doku düzeni desteklenmiyor")
+    struct.pack_into(f"<{count}I", body, 4, *(e + delta for e in _u32s(data, base + 4, count)))
+    for at in _image_slots(data, base, size):
+        if at is not None:
+            struct.pack_into("<I", body, at - base, _u32s(data, at)[0] + delta)
     return bytes(body)

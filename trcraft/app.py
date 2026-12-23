@@ -478,3 +478,4 @@ class App(ctk.CTk):
 def main() -> None:
     ctk.set_appearance_mode("dark")
     App().mainloop()
+    os._exit(0)  # bütün yazma işleri bitti; yanıt bekleyen bir çeviri isteği kapanışı geciktirmesin

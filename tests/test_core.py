@@ -225,6 +225,43 @@ def test_path_outside_game_is_refused(game, tmp_path):
         Backup(tmp_path / "y", game).target("../x")
 
 
+def test_locked_game_twice_still_restores(tmp_path, monkeypatch):
+    from trcraft import backup as B
+
+    game = tmp_path / "oyun"
+    game.mkdir()
+    file = game / "en.json"
+    file.write_bytes(b"ozgun")
+    Backup(tmp_path / "y", game).write("en.json", b"ozgun", b"P1")
+    real = B._write_atomic
+
+    def locked(path, data):
+        if path == file.resolve():
+            raise PermissionError
+        real(path, data)
+
+    monkeypatch.setattr(B, "_write_atomic", locked)
+    for _ in range(2):
+        with pytest.raises(PermissionError):
+            Backup(tmp_path / "y", game).write("en.json", b"ozgun", b"P2")
+    monkeypatch.setattr(B, "_write_atomic", real)
+    assert Backup(tmp_path / "y", game).restore().restored == ["en.json"] and file.read_bytes() == b"ozgun"
+
+
+def test_cancel_does_not_wait_for_a_stuck_request(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    release, cancel = threading.Event(), threading.Event()
+    monkeypatch.setattr(translate, "_google", lambda texts, s: (release.wait(20), texts)[1])
+    threading.Timer(0.2, cancel.set).start()
+    start = time.monotonic()
+    with pytest.raises(translate.Cancelled):
+        translate.Translator(tmp_path / "c.db").translate(["One day"], cancel=cancel)
+    assert time.monotonic() - start < 5
+    release.set()
+
+
 # --- servisler ---
 
 

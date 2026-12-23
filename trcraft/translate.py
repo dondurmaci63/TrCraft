@@ -12,7 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from . import protect
@@ -37,7 +37,7 @@ class _HTTPFailure(TranslateError):
 
 def _post(url: str, data: bytes, headers: dict[str, str], waits: tuple[float, ...] = (2, 5, 15)) -> bytes:
     """Geçici hatalarda bekleyip yeniden dener."""
-    for wait in (*waits, None):
+    for pause in (*waits, None):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=90) as r:
                 if "/sorry/" in r.url:
@@ -45,15 +45,15 @@ def _post(url: str, data: bytes, headers: dict[str, str], waits: tuple[float, ..
                 return r.read()
         except urllib.error.HTTPError as e:
             code = 429 if "/sorry/" in (e.url or "") else e.code
-            if code not in (429, 500, 502, 503, 504, 529) or wait is None:
+            if code not in (429, 500, 502, 503, 504, 529) or pause is None:
                 raise _HTTPFailure(code) from e
             after = e.headers.get("Retry-After", "") if e.headers else ""
             if after.isdigit():
-                wait = min(max(wait, int(after)), 60)
+                pause = min(max(pause, int(after)), 60)
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-            if wait is None:
+            if pause is None:
                 raise TranslateError("Çeviri servisine ulaşılamadı. İnternet bağlantını kontrol et.") from e
-        time.sleep(wait)
+        time.sleep(pause)
     raise AssertionError
 
 
@@ -191,10 +191,19 @@ class Translator:
                 raise Cancelled
             return self._call(chunk)
 
+        def result(future: Future) -> tuple[str, list[str]]:
+            while not future.done():
+                if cancel.is_set():
+                    raise Cancelled
+                wait([future], timeout=0.2)
+            return future.result()
+
         if chunks:
             pool = ThreadPoolExecutor(workers)
             try:
-                for n, (chunk, (used, out)) in enumerate(zip(chunks, pool.map(run, chunks)), 1):
+                futures = [pool.submit(run, chunk) for chunk in chunks]
+                for n, (chunk, future) in enumerate(zip(chunks, futures), 1):
+                    used, out = result(future)
                     if len(out) != len(chunk):
                         raise TranslateError("Çeviri servisi eksik yanıt verdi. Tekrar dene.")
                     done.update(zip(chunk, out))
@@ -206,5 +215,5 @@ class Translator:
                     if cancel.is_set():
                         raise Cancelled
             finally:
-                pool.shutdown(wait=True, cancel_futures=True)
+                pool.shutdown(wait=False, cancel_futures=True)  # takılan istek kullanıcıyı bekletmesin
         return [done[t] for t in texts]

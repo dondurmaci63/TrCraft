@@ -46,7 +46,7 @@ def atlas() -> tuple[bytes, list[tuple]]:
     return out.getvalue(), glyphs
 
 
-def build(version: int = 15, code: bool = True) -> bytes:
+def build(version: int = 15, code: bool = True, major: int = 1, fields: int = 1) -> bytes:
     png, glyphs = atlas()
     strings = [t for _, t in CALLS] + [COMPARED] + sorted({f for f, _ in CALLS}) + ["fnt"]
     out = bytearray(b"FORM\0\0\0\0")
@@ -58,7 +58,7 @@ def build(version: int = 15, code: bool = True) -> bytes:
         struct.pack_into("<I", out, base - 4, len(out) - base)
         return base
 
-    chunk("GEN8", lambda b: bytes([0, version]) + bytes(126))
+    chunk("GEN8", lambda b: bytes([0, version]) + bytes(42) + u32(major) + bytes(80))
     tpag = chunk("TPAG", lambda b: u32(1, b + 8) + struct.pack("<11H", 0, 0, 256, 128, 0, 0, 256, 128, 256, 128, 0) + b"\0\0") + 8
 
     def font(b):
@@ -106,8 +106,9 @@ def build(version: int = 15, code: bool = True) -> bytes:
         struct.pack_into("<3I", out, func + 4 + 12 * i, pointers[strings.index(name)] + 4, len(places), places[0])
 
     def txtr(b):
-        image = b + 16 + (-(b + 16) % 128)
-        return u32(1, b + 8, 0, image) + b"\0" * (image - b - 16) + png + b"\0" * (-(image + len(png)) % 128)
+        head = b + 12 + 4 * fields  # resim adresinden önceki alan sayısı sürüme göre değişir
+        image = head + (-head % 128)
+        return u32(1, b + 8, *[0] * fields, image) + b"\0" * (image - head) + png + b"\0" * (-(image + len(png)) % 128)
 
     chunk("TXTR", txtr)
     chunk("AUDO", lambda b: u32(1, b + 8, 5) + b"sound")
@@ -176,6 +177,29 @@ def test_unsupported_and_broken_files():
     for bad in (build(code=False), build(version=14), build()[:-4], b"FORM", b""):
         with pytest.raises(FormatError):
             gm.extract(bad, "data.win")
+
+
+@pytest.mark.parametrize("fields", [1, 2, 3, 6])
+@pytest.mark.parametrize("text", ["Basla", "Başla"])
+def test_single_texture_keeps_its_image(fields, text):
+    data = build(fields=fields)
+    tr = {ids(data)["Press any key to start"]: text * 200}
+    new = gm.apply(data, "data.win", tr)
+    base, _ = gm._parse(new).chunks["TXTR"]
+    entry = struct.unpack_from("<I", new, base + 4)[0]
+    image = struct.unpack_from("<I", new, entry + 4 * fields)[0]
+    assert new[image : image + len(atlas()[0])] == atlas()[0]
+    assert gm.intact(data, new, tr)
+    broken = bytearray(new)
+    struct.pack_into("<I", broken, entry + 4 * fields, image - 128)
+    assert not gm.intact(data, bytes(broken), tr)
+
+
+def test_hash_is_ordinary_text_in_gamemaker_2():
+    data = build(major=2)
+    assert "First line#of the text" in ids(data)
+    assert gm._wrap("Room #%d is locked", "Oda #%d kilitli", False) == "Oda #%d kilitli"
+    assert gm._wrap("a\nb c", "bir #2 iki", False).count("\n") == 1
 
 
 def test_wrap_keeps_line_count():

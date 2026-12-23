@@ -44,7 +44,11 @@ _ENGLISH_WORDS = re.compile(
 )
 _NAME = re.compile(r"\w*[a-z][A-Z]\w*|\.\w+")  # HardMode, .sav
 _LOWER_WORD = re.compile(r"[a-z0-9_]+")
-_BREAKS = re.compile(r"[ \t]*(?:\r?\n|(?<!\\)#)[ \t]*")
+# "#" yalnızca GameMaker 1'de satır başıdır; 2'de olduğu gibi görünür.
+_LINE = {True: r"(?:\r?\n|(?<!\\)#)", False: r"(?:\r?\n)"}
+_BREAKS = {hashes: re.compile(rf"[ \t]*{line}[ \t]*") for hashes, line in _LINE.items()}
+_GAPS = {hashes: re.compile(rf"((?:[ \t]*{line}[ \t]*){{2,}})") for hashes, line in _LINE.items()}
+_EDGES = {h: re.compile(rf"((?:{line}|[ \t])*)(.*?)((?:{line}|[ \t])*)$", re.S) for h, line in _LINE.items()}
 
 
 class _File:
@@ -66,6 +70,7 @@ class _File:
             raise FormatError("Bu GameMaker oyununun metinleri .exe içinde (YYC), çevrilemiyor")
         if data[self.chunks["GEN8"][0] + 1] < 15:
             raise FormatError("Bu GameMaker sürümü çok eski, desteklenmiyor")
+        self.hashes = self.u32(self.chunks["GEN8"][0] + 44) < 2  # ana sürüm
         base = self.chunks["STRG"][0]
         self.table = base + 4
         self.pointers = self.u32s(self.table, self.u32(base))
@@ -162,30 +167,25 @@ def _foreign(text: str) -> bool:
     return bool(_FOREIGN_LETTERS.search(text) or _FOREIGN_WORDS.search(text))
 
 
-def _flat(text: str) -> str:
+def _flat(text: str, hashes: bool = True) -> str:
     """Satır sonlarını kaldırır ki cümleler bölünmeden çevrilsin. Boş satır paragraf ayırır."""
-    body = _edges(text)[1]
-    paragraphs = re.split(r"(?:[ \t]*(?:\r?\n|(?<!\\)#)[ \t]*){2,}", body)
-    return "\n".join(_BREAKS.sub(" ", p) for p in paragraphs)
+    body = _EDGES[hashes].match(text).group(2)
+    return "\n".join(_BREAKS[hashes].sub(" ", p) for p in _GAPS[hashes].split(body)[::2])
 
 
-def _edges(text: str) -> tuple[str, str, str]:
-    m = re.match(r"((?:\r?\n|#|[ \t])*)(.*?)((?:\r?\n|(?<!\\)#|[ \t])*)$", text, re.S)
-    return m.group(1), m.group(2), m.group(3)
-
-
-def _wrap(source: str, flat: str) -> str:
+def _wrap(source: str, flat: str, hashes: bool = True) -> str:
     """Çeviriyi özgün metin kaç satırsa o kadar satıra, boyları dengeli olacak şekilde böler."""
-    head, body, tail = _edges(source)
-    gaps = re.split(r"((?:[ \t]*(?:\r?\n|(?<!\\)#)[ \t]*){2,})", body)
+    head, body, tail = _EDGES[hashes].match(source).groups()
+    gaps = _GAPS[hashes].split(body)
     parts = flat.split("\n")
     if len(parts) != len(gaps[::2]):
         parts, gaps = [" ".join(parts)], [body]
     out = []
     for i, part in enumerate(parts):
-        marks = _BREAKS.findall(gaps[2 * i])
+        marks = _BREAKS[hashes].findall(gaps[2 * i])
         mark = max(set(marks), key=marks.count) if marks else ""
-        part = re.sub(r"(?<!\\)#", r"\\#", part)  # çeviride kalan # satır başı sanılmasın
+        if hashes:
+            part = re.sub(r"(?<!\\)#", r"\\#", part)  # çeviride kalan # satır başı sanılmasın
         out.append(mark.strip(" \t").join(_balance(part.split(), len(marks) + 1)) if marks else part)
         if 2 * i + 1 < len(gaps):
             out.append(gaps[2 * i + 1])
@@ -238,7 +238,7 @@ def _wanted(f: _File) -> dict[int, str]:
     for i in sorted(texts):
         text, how = texts[i], uses[i]
         calls = {u for u in how if isinstance(u, tuple)}
-        flat = _flat(text)
+        flat = _flat(text, f.hashes)
         if (
             "cmp" in how  # kod bu yazıyla karşılaştırma yapıyor, değişirse oyun bozulur
             or any(_KEY_CALLS.match(name) for name, _ in calls)
@@ -281,6 +281,8 @@ def intact(data: bytes, patched: bytes, tr: dict[str, str]) -> bool:
                     return False
             elif a != b or old.raw(a + 4) != new.raw(b + 4):
                 return False
+        if "TXTR" in new.chunks and not gmfont.same_images(data, old.chunks["TXTR"], patched, new.chunks["TXTR"]):
+            return False
         if "FONT" in new.chunks:
             gmfont.check(data, old.chunks["FONT"][0], patched, new.chunks["FONT"][0])
     except (FormatError, ValueError, struct.error, IndexError):
@@ -297,7 +299,7 @@ def _apply(f: _File, tr: dict[str, str]) -> bytes:
     if not set(after) <= {"TXTR", "AUDO"}:
         raise FormatError("Bu GameMaker sürümünün dosya düzeni desteklenmiyor")
 
-    texts = {int(k): _wrap(f.raw(f.pointers[int(k)] + 4).decode("utf-8"), v) for k, v in tr.items()}
+    texts = {int(k): _wrap(f.raw(f.pointers[int(k)] + 4).decode("utf-8"), v, f.hashes) for k, v in tr.items()}
     fonts = gmfont.extend(data, f.chunks, set("".join(texts.values())))
     out = bytearray(data[:end])
     for i, text in texts.items():

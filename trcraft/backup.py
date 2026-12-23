@@ -117,15 +117,19 @@ class Backup:
             if digest(copy) != want:
                 raise BackupError(f"{rel} yedeklenemedi, oyuna dokunulmadı.")
         entry = {"ozgun": want, "yamali": hashlib.sha256(patched).hexdigest()}
-        if rel in self.files:
-            entry["onceki"] = self.files[rel]["yamali"]
+        if rel in self.files and target.exists():
+            now = digest(target)  # kayda değil dosyaya bakılır: önceki yazma yarıda kalmış olabilir
+            if self._is_ours(self.files[rel], now):
+                entry["onceki"] = now
         self.files[rel] = entry
         self._save()
         _write_atomic(target, patched)
 
     def put_back(self, rel: str, entry: dict[str, str], data: bytes) -> None:
         """Yarım kalan yamalamada dosyayı ve kaydını önceki hale getirir."""
-        _write_atomic(self.target(rel), data)
+        target = self.target(rel)
+        if not target.exists() or digest(target) != hashlib.sha256(data).hexdigest():
+            _write_atomic(target, data)
         self.files[rel] = entry
         self._save()
 

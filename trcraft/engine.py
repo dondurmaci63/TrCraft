@@ -104,5 +104,8 @@ def _rollback(backup: Backup, written: list[str], before: dict[str, dict[str, st
     """Bu turda yazılanları bir önceki hale getirir: yeni yamalananı özgününe, zaten yamalı olanı eski yamasına."""
     for rel in written:
         if rel in old_bytes:
-            backup.put_back(rel, before[rel], old_bytes[rel])
+            try:
+                backup.put_back(rel, before[rel], old_bytes[rel])
+            except OSError:  # kilitli dosya diğerlerini engellemesin; kaydı duruyor, sonra geri alınabilir
+                continue
     backup.restore([rel for rel in written if rel not in old_bytes and rel in backup.files])
