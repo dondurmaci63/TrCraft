@@ -31,18 +31,6 @@ def check(model: str = "") -> None:
         texts = ["New Game", "Resume", "Welcome, ninja! Press {0} to jump.", "{0} lives left", "ENGINE ROOM", "You did it. Impressive."]
         out = local.Model(Path(model)).translate(texts)
         Path(model, "deneme.txt").write_text("\n".join(f"{a} => {b}" for a, b in zip(texts, out, strict=True)), "utf-8")
-        probe = [
-            "engine room", "Engine room", "Engine Room", "ENGINE ROOM", "Legacy Levels", "legacy levels", "Legacy levels", "LEGACY LEVELS",
-            "lobby", "deck", "Deck", "costume dept.", "Costume Department", "Generator Room", "generator room", "Secret Area", "Hard Mode",
-            "Marathon Mode", "Special Thanks", "Particle Count", "Flash Intensity", "Rebind Keyboard", "Double Jump", "Total Stars",
-            "Special Levels", "Bonus Levels", "Frozen Forest", "Boss Rush", "Daily Challenge", "Level Editor", "Ice Cavern", "Iron Sword",
-            "Dark Knight", "Health Potion", "Natalie", "John Carter", "Anna Miller", "Dr. Sam Baker", "Captain Greatbeard", "Benji", "Rocky",
-            "Red Run", "Winter Is Coming", "view leaderboards", "red door", "the door is closed", "the lights are off", "window settings",
-        ]
-        model_ = local.Model(Path(model))
-        rows = zip(probe, model_.translate(probe), model_._run(probe), model_._run([p[:1].upper() + p[1:].lower() for p in probe]), model_._run([p.lower() for p in probe]))
-        with Path(model, "deneme.txt").open("a", encoding="utf-8") as f:
-            f.write("\n\n" + "\n".join(" | ".join(r) for r in rows))
         assert out[0] == "Yeni Oyun" and "{0}" in out[2] and "{0}" in out[3]
 
 

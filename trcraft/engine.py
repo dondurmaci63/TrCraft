@@ -14,7 +14,6 @@ from .model import FormatError
 from .translate import Cancelled, Translator
 
 Progress = Callable[[float, str], None]
-_SIMPLE = str.maketrans("ğĞıİşŞ", "gGiIsS")
 
 
 @dataclass
@@ -54,7 +53,7 @@ def patch(
     # 2. Çevir
     progress(0.02, f"{len(texts)} farklı metin çevriliyor")
     done = translator.translate(texts, lambda f: progress(0.02 + 0.83 * f, "Çevriliyor"), cancel)
-    table = {s: (t.translate(_SIMPLE) if simple_letters else t) for s, t in zip(texts, done, strict=True) if t is not None}
+    table = {s: t for s, t in zip(texts, done, strict=True) if t is not None}
 
     # 3. Yaz (dosya dosya; hepsi bellekte tutulmaz)
     outputs = {rel: formats.sidecar(rel) or rel for rel in units}
@@ -72,7 +71,7 @@ def patch(
             if not tr:
                 continue
             try:
-                patched = formats.build(rel, backup.target(rel), source, tr)
+                patched = formats.build(rel, backup.target(rel), source, tr, simple_letters)
             except FormatError as e:
                 result.skipped[rel] = str(e)
                 continue
