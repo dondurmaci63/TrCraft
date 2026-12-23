@@ -21,6 +21,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release download -R ggml-org/llama.cpp -p '*bin-ubuntu-x64.tar.gz' -O l.tgz && mkdir l && tar xf l.tgz -C l
+          find l -maxdepth 3 | head -60; ls -la l.tgz
+          test -n "$(find l -name llama-server)"
           python3 - "${{ matrix.ara }}" "${{ matrix.dosya }}" <<'P' > adres.txt
           import json, re, sys, urllib.request
           get = lambda u: json.load(urllib.request.urlopen(u, timeout=60))
