@@ -125,6 +125,11 @@ def usable(folder: Path) -> bool:
     return _complete(folder, QUICK)
 
 
+def leftovers(folder: Path) -> bool:
+    """Silinecek model dosyası var mı? Yarım kalan indirme de sayılır."""
+    return any((folder / f"{n}{end}").exists() for p in (QUICK, *GEMMA) for n in p.files for end in ("", ".part"))
+
+
 def size_text(folder: Path | None = None) -> str:
     """Bu bilgisayar için toplam boyut; klasör verilirse yalnız henüz inmemiş olan."""
     total = sum(size for p in _packs() if not (folder and _complete(folder, p)) for size, _ in p.files.values())

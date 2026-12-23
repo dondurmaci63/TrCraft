@@ -300,6 +300,9 @@ class Translator:
                 if cancel.is_set():
                     raise Cancelled
                 part = texts[i : i + _LOCAL_BATCH]
+                if self._weak:
+                    out += self._small(local, part)
+                    continue
                 try:
                     out += self._load(local).translate(part)
                 except TranslateError:
@@ -310,8 +313,22 @@ class Translator:
                     self._local_model.close()
                     self._local_model, self._weak = None, True
                     self._note(_WEAKER)
-                    out += self._load(local).translate(part)
+                    out += self._small(local, part)
         return out
+
+    def _small(self, local, texts: list[str]) -> list[str]:
+        """Güçlü model açılmayınca: küçüğün önceki turda çevirdikleri yeniden çevrilmez."""
+        tag, done = local.tag(self.model, True), {}
+        with self._lock:
+            if self._closed:
+                raise Cancelled
+            for t in texts:
+                if row := self._db.execute("SELECT v FROM ceviri WHERE k=?", (self._cache_key(t, tag),)).fetchone():
+                    done[t] = row[0]
+        left = [t for t in texts if t not in done]
+        if left:
+            done.update(zip(left, self._load(local).translate(left), strict=True))
+        return [done[t] for t in texts]
 
     def _load(self, local) -> local.Model | Gemma:
         with self._lock:

@@ -71,7 +71,17 @@ def test_multiline_goes_to_small_model(make):
     assert g.translate(["One\nTwo", "Three"]) == ["KOne\nTwo", "<Three>"]
 
 
-@pytest.mark.parametrize("how", [{"dead": "card"}, {"crash": "Boom"}])
+def test_too_big_request_goes_to_small_model(make):
+    g = make()
+    assert g.translate(["Huge text"]) == ["KHuge text"] and len(make.runs()) == 1
+
+
+def test_relative_folder(make, monkeypatch, tmp_path):
+    monkeypatch.chdir(tmp_path)
+    assert gemma.Gemma(Path("m"), pack({"g.gguf": b"x"}, ".g")).file == tmp_path / "m" / "g.gguf"
+
+
+@pytest.mark.parametrize("how", [{"dead": "card"}, {"crash": "Boom"}, {"full": "Boom"}])
 def test_card_trouble_restarts_on_processor(make, how):
     g = make(**how)
     assert g.translate(["Boom", "Bye now"]) == ["<Boom>", "<Bye now>"]
@@ -121,6 +131,12 @@ def test_translator_uses_small_model_when_strong_fails(make, monkeypatch, tmp_pa
     assert t.translate(["Bye now", "See you"]) == ["KBye now", "KSee you"]
     assert t.notes == [translate._WEAKER]
     assert {k.split("|")[0] for (k,) in t._db.execute("SELECT k FROM ceviri")} == {"local-kucuk"}
+    t.close()
+    # sonraki tur: Gemma yine açılamaz ama küçük modelin çevirdikleri yeniden çevrilmez
+    asked = []
+    monkeypatch.setattr(Quick, "translate", lambda self, texts: asked.extend(texts) or ["K" + x for x in texts])
+    t = translate.Translator(tmp_path / "c.db", "local", model=tmp_path)
+    assert t.translate(["Bye now", "Fresh", "See you"]) == ["KBye now", "KFresh", "KSee you"] and asked == ["Fresh"]
     t.close()
 
 

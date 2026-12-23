@@ -23,7 +23,7 @@ def steady(make, tries: int = 5):
         try:
             return make()
         except tkinter.TclError as e:
-            if not left or "Can't find a usable" not in str(e):
+            if not left or not any(m in str(e) for m in ("Can't find a usable", '"tcl_findLibrary"')):
                 raise
             time.sleep(0.5)
 
@@ -400,7 +400,8 @@ def test_window_icon():
     assert ui.ICON.is_file() and os.path.getsize(ui.ICON) > 1000
 
 
-def test_small_model_is_enough_when_big_one_cannot_download(bench):
+@pytest.mark.parametrize("stopped", [False, True])
+def test_small_model_is_enough_when_big_one_cannot_download(bench, stopped):
     class Model:
         def __init__(self, _folder):
             pass
@@ -412,7 +413,7 @@ def test_small_model_is_enough_when_big_one_cannot_download(bench):
             pass
 
     def download(*_):
-        raise local.ModelError("internet yok")
+        raise local.Stopped if stopped else local.ModelError("internet yok")
 
     bench.patch.setattr(local, "download", download)
     bench.patch.setattr(local, "ready", lambda _f: False)
@@ -422,6 +423,10 @@ def test_small_model_is_enough_when_big_one_cannot_download(bench):
     bench.open()
     bench.select()
     bench.app.translate()
+    if stopped:
+        bench.until(lambda: not bench.app.busy)
+        assert "küçük modelle" in bench.status and not bench.app.backup.is_patched
+        bench.app.primary.invoke()
     bench.until(lambda: not bench.app.busy and bench.app.backup.is_patched)
     assert bench.text()["play"] == "Yerel Play the game"
 

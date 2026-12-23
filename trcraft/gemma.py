@@ -93,7 +93,7 @@ class Gemma:
     """local.Model ile aynı arayüz. Çalıştırıcı ilk çeviride açılır; hiç açılmazsa ModelError."""
 
     def __init__(self, folder: Path, pack: Pack):
-        self.folder, self.file = folder, folder / next(iter(pack.files))
+        self.folder, self.file = folder, (folder / next(iter(pack.files))).absolute()  # yan süreç başka klasörde açılır
         self._quick: local.Model | None = None
         self._process: subprocess.Popen | None = None
         self._port, self._key = 0, ""
@@ -191,8 +191,10 @@ class Gemma:
             "chat_template_kwargs": {"enable_thinking": False},
         }
         status, raw = self._request("POST", "/v1/chat/completions", body, _ANSWER)
-        if status != 200:
-            raise ModelError(f"{_FAILED} (kod {status})")
+        if status >= 500:  # ekran kartının belleği yetmedi gibi: çökmüş sayılır
+            raise ConnectionError(f"kod {status}")
+        if status != 200:  # istek sığmadı: bu satırları küçük model çevirir
+            return [""] * len(lines)
         try:
             choice = json.loads(raw)["choices"][0]
             answer = choice["message"]["content"].split("\n")

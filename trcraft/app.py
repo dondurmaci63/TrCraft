@@ -487,16 +487,24 @@ class App(ctk.CTk):
 
         self._show("Başlıyorum…", primary=("Durdur", stop), bar=0)
 
-        started = time.monotonic()
+        first: tuple[float, float] | None = None  # ilk parçanın bittiği an ve oran; model açılışı hesaba girmesin
+        top = 0.0
 
         def progress(f: float, text: str) -> None:
+            nonlocal first, top
             stage = f"Türkçeye çevriliyor…  %{int(f * 100)}" if f < 0.85 else "Oyuna ekleniyor…"
-            spent = time.monotonic() - started
-            if f < 0.85 and service == "local":
+            if f < top:  # işareti bozulan satırların ikinci turu; çubuk geri gitmez
+                f, stage = top, "Son düzeltmeler yapılıyor…"
+            elif f < 0.85 and service == "local":
                 if f <= 0.02:
                     stage = "Yerel çeviri modeli açılıyor, birkaç dakika sürebilir…"
-                elif spent > 30:
-                    stage += f"  ·  {_left(spent * (0.85 - f) / (f - 0.02))}\nDurdurursan çevrilenler saklanır, sonra kaldığı yerden sürer."
+                else:
+                    now = time.monotonic()
+                    first = first or (now, f)
+                    if f > first[1] and now - first[0] > 20:
+                        stage += f"  ·  {_left((now - first[0]) * (0.85 - f) / (f - first[1]))}"
+                    stage += "\nDurdurursan çevrilenler saklanır, sonra kaldığı yerden sürer."
+            top = f
 
             def draw() -> None:
                 if self.busy:
@@ -614,6 +622,12 @@ class App(ctk.CTk):
             self._ready()
             then()
 
+        def stopped() -> None:
+            finished("İndirmeyi durdurdun. Tekrar başlatırsan kaldığı yerden devam eder.", DIM)
+            if then and local.usable(self.model):
+                text = "İndirmeyi durdurdun, sonra kaldığı yerden sürer. İstersen şimdi elindeki küçük modelle çevireyim; Türkçesi daha zayıf olur."
+                self._show(text, DIM, ("Küçük modelle çevir", resume), ("Vazgeç", self._back))
+
         def work() -> Callable[[], None]:
             try:
                 local.download(self.model, progress, cancel)
@@ -622,7 +636,7 @@ class App(ctk.CTk):
                     return resume
                 raise
             except local.Stopped:
-                return lambda: finished("İndirmeyi durdurdun. Tekrar başlatırsan kaldığı yerden devam eder.", DIM)
+                return stopped
             if then:
                 return resume
             return lambda: finished("Yerel çeviri hazır! Artık internet olmadan da çeviri yapabilirsin.", GREEN)
@@ -739,7 +753,7 @@ class App(ctk.CTk):
             else:
                 describe()
 
-        delete = ctk.CTkButton(extra, text=f"İndirileni sil ({local.size_text()} yer açar)", command=drop, **link)
+        delete = ctk.CTkButton(extra, text="İndirileni sil", command=drop, **link)
 
         usage = ctk.CTkLabel(extra, text="", font=(FONT, 13), text_color=DIM)
 
@@ -783,7 +797,7 @@ class App(ctk.CTk):
                     text += "Hızlıdır ama Türkçesi o kadar doğal değildir. "
                 about.configure(text=text + ("İndirildi, kullanıma hazır." if here else f"Bir kez {local.size_text(self.model)} indirilir."))
                 credit.pack(anchor="w")
-                if here:
+                if local.leftovers(self.model):
                     delete.pack(anchor="w")
 
         def save() -> None:

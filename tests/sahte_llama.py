@@ -34,6 +34,10 @@ class Handler(BaseHTTPRequestHandler):
         assert body["grammar"].count(". ") == len(lines)
         if rules.get("crash") and any(rules["crash"] in t for _, t in lines) and not no_card:
             os._exit(9)
+        if rules.get("full") and any(rules["full"] in t for _, t in lines) and not no_card:
+            return self._send({}, 500)
+        if any("Huge" in t for _, t in lines):
+            return self._send({}, 400)
         answers = rules["answers"]
         out = []
         for n, text in lines:
