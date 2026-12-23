@@ -1,9 +1,15 @@
+import dataclasses
 import hashlib
 import json
+import random
+import shutil
+import subprocess
+import sys
 import threading
 import zipfile
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -129,3 +135,86 @@ def test_full_disk_leaves_old(tmp_path, monkeypatch):
     with pytest.raises(OSError):
         update.install(app / "TrCraft.exe", new, wait=0)
     assert state(app) == before
+
+
+class Ranged(BaseHTTPRequestHandler):
+    """TrCraft.zip'i parça parça da veren sunucu."""
+
+    def do_GET(self):
+        body, asked = self.server.files[self.path[1:]], self.headers.get("Range")
+        a, b = 0, len(body)
+        if asked:
+            first, _, last = asked[6:].partition("-")
+            a, b = int(first), int(last) + 1 if last else b
+        self.server.sent.append((self.path[1:], b - a))
+        self.send_response(206 if asked else 200)
+        if asked:
+            self.send_header("Content-Range", f"bytes {a}-{b - 1}/{len(body)}")
+        self.send_header("Content-Length", str(b - a))
+        self.end_headers()
+        self.wfile.write(body[a:b])
+
+    def log_message(self, *_a):
+        pass
+
+
+@pytest.fixture
+def delta(tmp_path, monkeypatch):
+    """Kurulu eski sürüm + yayındaki yeni sürüm; tools/liste.py gerçekten çalışır."""
+    rnd = random.Random(2)
+    same, big = rnd.randbytes(6_000_000), rnd.randbytes(700_000)
+    app, new = tmp_path / "app", tmp_path / "paket" / "TrCraft"
+    for root, code in ((app, b"eski"), (new, b"yeni")):
+        (root / "_internal" / "alt").mkdir(parents=True)
+        (root / "TrCraft.exe").write_bytes(code)
+        (root / "_internal" / "buyuk.dll").write_bytes(same)
+        (root / "_internal" / "alt" / "ğ.dll").write_bytes(code + big)
+    (new / "_internal" / "ek.txt").write_text("ek")
+    (app / "TrCraft.exe").rename(app / "Benim.exe")
+    pack = Path(shutil.make_archive(str(tmp_path / "TrCraft"), "zip", new.parent, "TrCraft"))
+    listing = tmp_path / "TrCraft.json"
+    subprocess.run([sys.executable, Path(__file__).parents[1] / "tools" / "liste.py", new, listing], check=True)
+    http = ThreadingHTTPServer(("127.0.0.1", 0), Ranged)
+    http.files, http.sent = {"TrCraft.zip": pack.read_bytes(), "TrCraft.json": listing.read_bytes()}, []
+    threading.Thread(target=http.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{http.server_port}"
+    http.release = lambda: update.Release(
+        "2.0.0", f"{base}/TrCraft.zip", hashlib.sha256(http.files["TrCraft.zip"]).hexdigest(), len(http.files["TrCraft.zip"]),
+        (f"{base}/TrCraft.json", hashlib.sha256(listing.read_bytes()).hexdigest()),
+    )  # fmt: skip
+    http.new, http.app = new, app
+    monkeypatch.setattr(update, "installed_exe", lambda: app / "Benim.exe")
+    yield http
+    http.shutdown()
+    http.server_close()
+
+
+def tree(folder):
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+def test_only_changed_files_are_downloaded(delta, tmp_path):
+    before, seen = tree(delta.app), []
+    exe = update.download(delta.release(), tmp_path / "g", seen.append, threading.Event())
+    assert tree(exe.parent) == tree(delta.new) and tree(delta.app) == before
+    assert sum(n for _, n in delta.sent) < 2_000_000 and seen[-1] == 1.0  # 6,7 MB yerine
+    assert [p.name for p in (tmp_path / "g").iterdir()] == ["TrCraft"]
+
+
+@pytest.mark.parametrize("problem", ["liste", "eksik", "zip"])
+def test_falls_back_to_whole_package(delta, tmp_path, problem):
+    release = delta.release()
+    if problem == "liste":
+        delta.files["TrCraft.json"] = b"{}"
+    elif problem == "eksik":
+        raw = json.dumps({"TrCraft.exe": "0" * 64}).encode()
+        delta.files["TrCraft.json"] = raw
+        release = dataclasses.replace(release, files=(release.files[0], hashlib.sha256(raw).hexdigest()))
+    else:  # listedeki özet ile paketteki dosya uyuşmuyor
+        names = json.loads(delta.files["TrCraft.json"]) | {"_internal/ek.txt": "0" * 64}
+        raw = json.dumps(names).encode()
+        delta.files["TrCraft.json"] = raw
+        release = dataclasses.replace(release, files=(release.files[0], hashlib.sha256(raw).hexdigest()))
+    exe = update.download(release, tmp_path / "g", lambda f: None, threading.Event())
+    assert tree(exe.parent) == tree(delta.new)
+    assert sum(n for name, n in delta.sent if name == "TrCraft.zip") >= release.size

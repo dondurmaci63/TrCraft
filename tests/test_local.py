@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from trcraft import local, translate
+from trcraft import fetch, local, translate
 
 DATA = {"config.json": b"{}" * 10, "model.bin": bytes(range(256)) * 4000}
 
@@ -52,7 +52,7 @@ def server(monkeypatch, tmp_path):
     monkeypatch.setattr(local, "HOST", f"http://127.0.0.1:{http.server_port}")
     monkeypatch.setattr(local, "QUICK", pack(DATA, ".tamam"))
     monkeypatch.setattr(local, "SERVER", tmp_path / "yok")
-    monkeypatch.setattr(local, "_PAUSE", 0)
+    monkeypatch.setattr(fetch, "_PAUSE", 0)
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     yield state
     http.shutdown()

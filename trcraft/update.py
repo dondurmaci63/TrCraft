@@ -19,13 +19,18 @@ import urllib.error
 import urllib.request
 import zipfile
 from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import __version__
+from .fetch import LANES, Broken, NoRange, Offline, Refused, Stopped, fetch, sha_of, span
 
 API = "https://api.github.com/repos/dondurmaci63/TrCraft/releases/latest"
 ZIP, EXE, INTERNAL = "TrCraft.zip", "TrCraft.exe", "_internal"
+LIST = "TrCraft.json"  # paketteki her dosyanın sha256 özeti; tools/liste.py yazar
+_PIECE = 4 << 20
+_TAIL = 1 << 20  # ZIP'in içindekiler bölümü buna sığar
 UPDATED, FAILED = "--updated", "--update-failed"
 _OFFLINE = "Güncelleme sunucusuna ulaşamadım. İnternet bağlantını kontrol edip tekrar dene."
 _BROKEN = "İnen güncelleme eksik ya da bozuk, o yüzden kurmadım. Biraz sonra tekrar dene."
@@ -35,16 +40,13 @@ class UpdateError(Exception):
     """Mesaj kullanıcıya gösterilir."""
 
 
-class Stopped(Exception):
-    """Kullanıcı vazgeçti."""
-
-
 @dataclass(frozen=True)
 class Release:
     version: str
     url: str
     sha256: str
     size: int
+    files: tuple[str, str] | None = None  # LIST dosyasının adresi ve özeti
 
 
 def installed_exe() -> Path | None:
@@ -75,13 +77,17 @@ def newer(current: str = __version__) -> Release | None:
     latest, mine = _number(body.get("tag_name") or ""), _number(current)
     if latest is None or mine is None or latest <= mine:
         return None
-    asset = next((a for a in body.get("assets", []) if a["name"] == ZIP), None)
-    if asset is None:  # yayın hazırlanıyor, dosya henüz yüklenmedi
+    assets = {a["name"]: a for a in body.get("assets", [])}
+    if ZIP not in assets:  # yayın hazırlanıyor, dosya henüz yüklenmedi
         return None
-    kind, _, sha = (asset.get("digest") or "").partition(":")
-    if kind != "sha256" or not sha:
+    found = {}
+    for name in (ZIP, LIST):
+        kind, _, sha = (assets.get(name, {}).get("digest") or "").partition(":")
+        if kind == "sha256" and sha:
+            found[name] = assets[name]["browser_download_url"], sha.lower()
+    if ZIP not in found:
         raise UpdateError(_BROKEN)
-    return Release(".".join(map(str, latest)), asset["browser_download_url"], sha.lower(), asset["size"])
+    return Release(".".join(map(str, latest)), *found[ZIP], assets[ZIP]["size"], found.get(LIST))
 
 
 def check_writable(folder: Path) -> None:
@@ -97,31 +103,102 @@ def check_writable(folder: Path) -> None:
 
 def download(release: Release, staging: Path, progress: Callable[[float], None], cancel: threading.Event) -> Path:
     """İndirir, doğrular, açar. Yeni sürümün .exe yolunu döndürür."""
-    _remove(staging)
+    part = staging / f"{release.sha256[:16]}.part"
+    if staging.is_dir():
+        for old in staging.iterdir():
+            if old != part:  # yarım kalan aynı güncelleme kaldığı yerden sürer
+                _remove(old)
     staging.mkdir(parents=True, exist_ok=True)
-    archive, sha, got = staging / ZIP, hashlib.sha256(), 0
-    try:
-        with _open(release.url) as r, archive.open("wb") as f:
-            while block := r.read(1 << 18):
-                if cancel.is_set():
-                    raise Stopped
-                f.write(block)
-                sha.update(block)
-                got += len(block)
-                progress(min(got / max(release.size, 1), 1.0))
-    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-        raise UpdateError(_OFFLINE) from e
-    if sha.hexdigest() != release.sha256:
-        raise UpdateError(_BROKEN)
-    with zipfile.ZipFile(archive) as z:
-        z.extractall(staging)
-    archive.unlink()
-    exe = staging / "TrCraft" / EXE
-    if not exe.is_file() or not (exe.parent / INTERNAL).is_dir():
+    folder, mine = staging / "TrCraft", installed_exe()
+    if not (release.files and mine and not part.exists() and _changed_only(release, mine, folder, progress, cancel)):
+        _remove(folder)
+        try:
+            fetch(release.url, part, release.size, release.sha256, lambda got: progress(got / max(release.size, 1)), cancel)
+        except (Offline, Refused) as e:
+            raise UpdateError(_OFFLINE) from e
+        except Broken as e:
+            raise UpdateError(_BROKEN) from e
+        with zipfile.ZipFile(part) as z:
+            z.extractall(staging)
+        part.unlink()
+    exe = folder / EXE
+    if not exe.is_file() or not (folder / INTERNAL).is_dir():
         raise UpdateError(_BROKEN)
     if cancel.is_set():
         raise Stopped
     return exe
+
+
+def _changed_only(release: Release, exe: Path, folder: Path, progress: Callable[[float], None], cancel: threading.Event) -> bool:
+    """Değişmeyen dosyaları kurulu sürümden alır, yalnız değişenleri ZIP'in içinden indirir. Olmazsa False: tamamı iner."""
+    assert release.files
+    url, sha = release.files
+    partial = folder.with_name("parca.zip")
+    try:
+        with _open(url) as r:
+            raw = r.read()
+        if hashlib.sha256(raw).hexdigest() != sha:
+            return False
+        wanted: dict[str, str] = json.loads(raw)
+        tail = max(0, release.size - _TAIL)
+        with partial.open("wb") as f:  # ZIP'in yalnız gereken yerleri dolar, arası boş kalır
+            f.seek(tail)
+            f.write(span(release.url, tail, release.size, cancel))
+        with zipfile.ZipFile(partial) as z:
+            entries = {i.filename: i for i in z.infolist() if not i.is_dir()}
+            if entries.keys() != {f"TrCraft/{name}" for name in wanted}:
+                return False
+            starts = sorted(i.header_offset for i in entries.values()) + [z.start_dir]
+        end_of = dict(zip(starts, starts[1:]))
+        missing = []
+        for name, digest in wanted.items():
+            if cancel.is_set():
+                raise Stopped
+            have = exe if name == EXE else exe.parent / name
+            if have.is_file() and sha_of(have) == digest:
+                target = folder / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(have, target)
+            else:
+                missing.append(entries[f"TrCraft/{name}"])
+        total = sum(end_of[i.header_offset] - i.header_offset for i in missing)
+        if total > release.size // 2:
+            return False  # çoğu değişmiş: tamamını çok bağlantıyla indirmek daha hızlı
+        got = 0
+
+        def count(n: int) -> None:
+            nonlocal got
+            got += n
+            progress(min(got / max(total, 1), 1.0))
+
+        pieces: list[list[int]] = []  # yan yana duranlar tek istekte iner
+        for start, end in sorted((i.header_offset, end_of[i.header_offset]) for i in missing):
+            if pieces and pieces[-1][1] == start and end - pieces[-1][0] <= _PIECE:
+                pieces[-1][1] = end
+            else:
+                pieces.append([start, end])
+        pool = ThreadPoolExecutor(LANES)
+        try:
+            jobs = {pool.submit(span, release.url, a, b, cancel, count): a for a, b in pieces}
+            with partial.open("r+b") as f:
+                while jobs:
+                    done, _ = wait(jobs, 0.2, FIRST_COMPLETED)
+                    if cancel.is_set():
+                        raise Stopped
+                    for job in done:
+                        f.seek(jobs.pop(job))
+                        f.write(job.result())
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+        with zipfile.ZipFile(partial) as z:
+            z.extractall(folder.parent, missing)
+        return all(sha_of(folder / name) == digest for name, digest in wanted.items())
+    except Stopped:
+        raise
+    except (NoRange, Offline, OSError, ValueError, KeyError, zipfile.BadZipFile):
+        return False
+    finally:
+        _remove(partial)
 
 
 def start(exe: Path, *args: str, folder: Path | None = None) -> None:

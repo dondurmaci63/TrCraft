@@ -7,20 +7,17 @@ translate.py bu modülü yalnız gerekince içeride yükler.
 
 from __future__ import annotations
 
-import hashlib
-import http.client
 import os
 import re
 import shutil
 import sys
 import threading
-import urllib.error
-import urllib.request
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .fetch import Broken, Offline, Refused, Stopped, fetch, sha_of, size_of
 from .translate import TranslateError
 
 if TYPE_CHECKING:
@@ -63,8 +60,6 @@ GEMMA = (
 )  # fmt: skip
 SERVER = Path(__file__).with_name("llama") / ("llama-server.exe" if sys.platform == "win32" else "llama-server")
 LOG = "sunucu.txt"  # Gemma'nın çalıştırıcısının günlüğü
-_TRIES = 5  # hiç ilerlemeden üst üste denenecek en çok sayı
-_PAUSE = 2.0
 _SPARE = 50_000_000
 _OFFLINE = "Yerel çeviri modelini indiremedim. İnternet bağlantını kontrol edip tekrar dene, kaldığım yerden sürdürürüm."
 _BROKEN = "İnen model dosyası bozuk çıktı, o yüzden sildim. Tekrar dene."
@@ -74,10 +69,6 @@ _LOAD = "Yerel çeviri modelini açamadım. Ayarlardan modeli silip yeniden indi
 
 class ModelError(TranslateError):
     """Mesaj kullanıcıya gösterilir."""
-
-
-class Stopped(Exception):
-    """Kullanıcı vazgeçti."""
 
 
 def memory() -> float:
@@ -151,18 +142,6 @@ def load(folder: Path, weak: bool = False) -> Model | Gemma:
     return Model(folder)
 
 
-def _size(path: Path) -> int:
-    try:
-        return path.stat().st_size
-    except OSError:
-        return 0
-
-
-def _sha(path: Path) -> str:
-    with path.open("rb") as f:
-        return hashlib.file_digest(f, "sha256").hexdigest()
-
-
 def download(folder: Path, progress: Callable[[float], None], cancel: threading.Event) -> None:
     """Eksik dosyaları indirip doğrular. Yarıda kalan `.part` dosyasından sürer."""
     packs = [p for p in _packs() if not _complete(folder, p)]
@@ -171,7 +150,7 @@ def download(folder: Path, progress: Callable[[float], None], cancel: threading.
         folder.mkdir(parents=True, exist_ok=True)
         for p in packs:
             (folder / p.mark).unlink(missing_ok=True)
-        have = sum(min(max(_size(folder / n), _size(folder / f"{n}.part")), s) for p in packs for n, (s, _) in p.files.items())
+        have = sum(min(max(size_of(folder / n), size_of(folder / f"{n}.part")), s) for p in packs for n, (s, _) in p.files.items())
         if shutil.disk_usage(folder).free < (need := total - have + _SPARE):
             raise ModelError(f"Diskte yer yetmiyor: model için yaklaşık {need // 1_000_000} MB boş yer gerekli.")
         done = 0
@@ -180,71 +159,20 @@ def download(folder: Path, progress: Callable[[float], None], cancel: threading.
                 if cancel.is_set():
                     raise Stopped
                 target, part = folder / name, folder / f"{name}.part"
-                if _size(target) != size or _sha(target) != sha:
-                    _fetch(f"{p.url}/{name}", part, size, lambda got: progress((done + got) / total), cancel)
-                    if _sha(part) != sha:
-                        part.unlink()
-                        raise ModelError(_BROKEN)
+                if size_of(target) != size or sha_of(target) != sha:
+                    fetch(f"{p.url}/{name}", part, size, sha, lambda got: progress((done + got) / total), cancel)
                     os.replace(part, target)
                 done += size
                 progress(done / total)
             (folder / p.mark).write_text(p.revision, encoding="utf-8")
+    except Offline as e:
+        raise ModelError(_OFFLINE) from e
+    except Broken as e:
+        raise ModelError(_BROKEN) from e
+    except Refused as e:
+        raise ModelError(f"Model sunucusu dosyayı vermedi (kod {e.code}). Daha sonra tekrar dene.") from e
     except OSError as e:
         raise ModelError(_DISK) from e
-
-
-def _fetch(url: str, part: Path, size: int, progress: Callable[[int], None], cancel: threading.Event) -> None:
-    """`part` dosyasını `size` bayta tamamlar. Bağlantı koparsa kaldığı yerden yeniden dener."""
-    failures = 0
-    while (start := _size(part)) != size:
-        if start > size:
-            part.unlink()
-            continue
-        headers = {"User-Agent": "TrCraft"}
-        if start:
-            headers["Range"] = f"bytes={start}-"
-        error: Exception | None = None
-        try:
-            with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30) as r:
-                resumed = r.status == 206 and r.headers.get("Content-Range", "").startswith(f"bytes {start}-")
-                if r.status == 206 and not resumed:
-                    part.unlink(missing_ok=True)  # istemediğimiz bir aralık geldi: baştan
-                    raise http.client.HTTPException("Content-Range")
-                got = start if resumed else 0
-                with part.open("ab" if resumed else "wb") as f:
-                    while True:
-                        if cancel.is_set():
-                            raise Stopped
-                        try:
-                            block = r.read1(1 << 18)
-                        except (OSError, http.client.HTTPException) as e:
-                            error = e
-                            break
-                        if not block:
-                            break
-                        got += len(block)
-                        if got > size:
-                            break
-                        f.write(block)  # disk hatası download'da yakalanır
-                        progress(got)
-            if got > size:
-                part.unlink()
-                raise ModelError(_BROKEN)
-        except urllib.error.HTTPError as e:
-            if e.code == 416:
-                part.unlink(missing_ok=True)
-            elif e.code < 500 and e.code not in (408, 429):
-                raise ModelError(f"Model sunucusu dosyayı vermedi (kod {e.code}). Daha sonra tekrar dene.") from e
-            error = e
-        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as e:
-            error = e
-        if _size(part) == size:
-            return
-        failures = 0 if _size(part) > start else failures + 1
-        if failures >= _TRIES:
-            raise ModelError(_OFFLINE) from error
-        if cancel.wait(_PAUSE * failures):
-            raise Stopped
 
 
 def remove(folder: Path) -> None:
