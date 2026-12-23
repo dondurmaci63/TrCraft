@@ -31,6 +31,22 @@ jobs:
           $p = Start-Process dist/TrCraft.exe --check -PassThru
           if (-not $p.WaitForExit(120000)) { $p.Kill($true); throw "Denetim bitmedi (hata penceresi açık kalmış olabilir)" }
           if ($p.ExitCode -ne 0) { throw "Denetim başarısız: $($p.ExitCode)" }
+      - name: Açılış süresini ölç (tek dosya / klasör)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          pyinstaller --noconfirm --onedir --windowed --name TrCraft --paths . --distpath klasor --workpath build2 --specpath build2 --collect-all UnityPy --collect-all TypeTreeGeneratorAPI --collect-all customtkinter --collect-submodules trcraft --exclude-module fmod_toolkit --exclude-module pyfmodex trcraft/__main__.py 2>$null
+          foreach ($exe in "dist/TrCraft.exe", "klasor/TrCraft/TrCraft.exe") {
+            foreach ($n in 1..4) {
+              $t = [Diagnostics.Stopwatch]::StartNew()
+              Start-Process $exe
+              while (-not (Get-Process TrCraft -ErrorAction SilentlyContinue | Where-Object MainWindowTitle) -and $t.Elapsed.TotalSeconds -lt 60) { Start-Sleep -Milliseconds 50 }
+              "SURE $exe $n $([math]::Round($t.Elapsed.TotalSeconds, 2)) sn"
+              Stop-Process -Name TrCraft -Force
+              Start-Sleep 2
+            }
+          }
+          "BOYUT $((Get-ChildItem klasor -Recurse | Measure-Object Length -Sum).Sum)"
       - name: Aç ve ekran görüntüsü al
         shell: pwsh
         run: |
