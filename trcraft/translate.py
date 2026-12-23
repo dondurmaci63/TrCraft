@@ -119,6 +119,7 @@ _FELL_BACK = "İnternetteki servise ulaşamadım, kalan metinleri bilgisayarınd
 _NO_MODEL = "Yerel çeviri modeli henüz inmemiş. Önce ayarlardan indir."
 _DEEPL_BATCH = 50  # DeepL bir istekte en çok bu kadar metin alır
 _LOCAL_BATCH = 16  # küçük parça: ilerleme sık kaydedilsin
+_STRONG_BATCH, _STRONG_TOGETHER = 8, 4  # güçlü model aynı anda birkaç küçük parçada daha hızlı (gemma.TOGETHER)
 _WEAKER = "Güçlü yerel model bu bilgisayarda açılamadı, metinleri küçük yerel model çevirdi. Büyük programları kapatıp yeniden deneyebilirsin."
 
 
@@ -295,25 +296,30 @@ class Translator:
         from . import local
 
         out: list[str] = []
-        for i in range(0, len(texts), _LOCAL_BATCH):
-            with self._model_lock:  # model bir kez yüklenir, aynı anda tek iş yapar
-                if cancel.is_set():
-                    raise Cancelled
-                part = texts[i : i + _LOCAL_BATCH]
-                if self._weak:
-                    out += self._small(local, part)
-                    continue
-                try:
-                    out += self._load(local).translate(part)
-                except TranslateError:
-                    if cancel.is_set() or self._closed:
-                        raise Cancelled from None
-                    if self._local_model is None or isinstance(self._local_model, local.Model):
-                        raise
-                    self._local_model.close()
-                    self._local_model, self._weak = None, True
-                    self._note(_WEAKER)
-                    out += self._small(local, part)
+        while len(out) < len(texts):
+            if cancel.is_set():
+                raise Cancelled
+            if self._weak:
+                with self._model_lock:  # küçük model aynı anda tek iş yapar
+                    out += self._small(local, texts[len(out) : len(out) + _LOCAL_BATCH])
+                continue
+            model = self._load(local)
+            try:
+                if isinstance(model, local.Model):
+                    with self._model_lock:
+                        out += model.translate(texts[len(out) : len(out) + _LOCAL_BATCH])
+                else:
+                    out += model.translate(texts[len(out) : len(out) + _STRONG_BATCH])
+            except TranslateError:
+                if cancel.is_set() or self._closed:
+                    raise Cancelled from None
+                if isinstance(model, local.Model):
+                    raise
+                with self._model_lock:
+                    if not self._weak:  # aynı anda çalışan başka bir parça çoktan geçmediyse
+                        model.close()
+                        self._weak, self._local_model = True, None
+                        self._note(_WEAKER)
         return out
 
     def _small(self, local, texts: list[str]) -> list[str]:
@@ -391,7 +397,13 @@ class Translator:
                 if row:
                     done[t] = row[0]
                     break
-        limits = {"deepl": (6000, _DEEPL_BATCH, 4), "local": (2500, _LOCAL_BATCH, 1)}
+        local = (2500, _LOCAL_BATCH, 1)
+        if self.engine == "local":
+            from .local import tag
+
+            if self._local_tag() != tag(self.model, True):
+                local = (2500, _STRONG_BATCH, _STRONG_TOGETHER)
+        limits = {"deepl": (6000, _DEEPL_BATCH, 4), "local": local}
         max_chars, max_items, workers = limits.get(self.engine, (4000, 100, 4))
         chunks: list[list[str]] = []
         size = 0

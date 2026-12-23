@@ -4,7 +4,9 @@ import json
 import os
 import re
 import sys
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 args = sys.argv[1:]
 rules = json.loads(os.environ["FAKE_LLAMA"])
@@ -13,6 +15,7 @@ with open(rules["log"], "a", encoding="utf-8") as f:
 no_card = "--device" in args
 if rules.get("dead") == "always" or (rules.get("dead") == "card" and not no_card):
     sys.exit(3)
+lock, busy, most = threading.Lock(), 0, 0
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -30,6 +33,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers["Authorization"] != "Bearer " + os.environ["LLAMA_API_KEY"]:
             return self._send({}, 401)
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        global busy, most
+        if rules.get("slow"):
+            with lock:
+                busy += 1
+                most = max(most, busy)
+            time.sleep(rules["slow"])
+            with lock:
+                busy -= 1
+            with open(rules["log"] + ".most", "w") as f:
+                f.write(str(most))
         lines = [re.match(r"(\d+)\. (.*)", line).groups() for line in body["messages"][1]["content"].split("\n")]
         assert body["grammar"].count(". ") == len(lines)
         if rules.get("crash") and any(rules["crash"] in t for _, t in lines) and not no_card:
@@ -51,4 +64,4 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-HTTPServer(("127.0.0.1", int(args[args.index("--port") + 1])), Handler).serve_forever()
+ThreadingHTTPServer(("127.0.0.1", int(args[args.index("--port") + 1])), Handler).serve_forever()

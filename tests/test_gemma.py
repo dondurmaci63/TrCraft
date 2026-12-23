@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -87,6 +88,41 @@ def test_card_trouble_restarts_on_processor(make, how):
     assert g.translate(["Boom", "Bye now"]) == ["<Boom>", "<Bye now>"]
     runs = [r["args"] for r in make.runs()]
     assert len(runs) == 2 and "--device" not in runs[0] and runs[1][-2:] == ["--device", "none"]
+
+
+def together(g, texts):
+    with ThreadPoolExecutor(4) as pool:
+        return [t for out in pool.map(lambda t: g.translate([t]), texts) for t in out]
+
+
+@pytest.mark.parametrize("length, most", [(1, 4), (5000, 1)])  # uzunlar ortak bağlamı taşırmasın diye sırayla
+def test_asks_together_while_context_has_room(make, tmp_path, length, most):
+    g = make(slow=0.2)
+    texts = [f"Line {'x' * length} {i}" for i in range(8)]
+    assert together(g, texts) == [f"<{t}>" for t in texts]
+    assert len(make.runs()) == 1 and int((tmp_path / "log.txt.most").read_text()) == most
+
+
+@pytest.mark.parametrize("how", [{"crash": "Boom"}, {"full": "Boom"}])
+def test_crash_while_asking_together_restarts_once(make, how):
+    g = make(slow=0.1, **how)
+    texts = ["Boom one", "Bye now", "Boom two", "See you", "Boom three", "Hello there"]
+    assert together(g, texts) == [f"<{t}>" for t in texts]
+    assert len(make.runs()) == 2 and g._free == gemma._CONTEXT
+
+
+def test_translator_asks_together_and_falls_back_once(make, monkeypatch, tmp_path):
+    monkeypatch.setattr(local, "usable", lambda _f: True)
+    monkeypatch.setattr(local, "tag", lambda folder, weak=False: "local-kucuk" if weak else "local-buyuk")
+    texts = [f"Line number {i}" for i in range(80)]
+    for dead, sign in ((None, "G{}"), ("always", "K{}")):
+        g, loads = make(dead=dead, slow=0.05, answers={x: "G" + x for x in texts}), []
+        monkeypatch.setattr(local, "load", lambda f, weak=False: loads.append(weak) or (Quick(f) if weak else g))  # noqa: B023
+        t = translate.Translator(tmp_path / f"{dead}.db", "local", model=tmp_path)
+        assert t.translate(texts) == [sign.format(x) for x in texts]
+        assert loads == ([False, True] if dead else [False]) and len(t.notes) == bool(dead)
+        t.close()
+    assert int((tmp_path / "log.txt.most").read_text()) == 4
 
 
 def test_never_starting_is_an_error(make):

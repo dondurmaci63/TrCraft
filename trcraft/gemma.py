@@ -17,6 +17,8 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import local
@@ -32,7 +34,8 @@ Rules:
 - Keep ALL CAPS lines in capitals (Turkish İ/I), keep menu items short.
 - Usual terms: level = bölüm, checkpoint = kontrol noktası, save = kayıt, controller = oyun kolu, rebind = tuşları değiştir, \
 engine room = makine dairesi, crew quarters = mürettebat kamaraları, ammo = cephane."""
-_CONTEXT = 8192
+_CONTEXT = 8192  # aynı anda sorulan bütün istekler bunu paylaşır
+TOGETHER = 4  # aynı anda sorulan istek
 _LONGEST = 6000  # harf; daha uzun tek satırı küçük model cümle cümle çevirir
 _START = 900.0  # yavaş diskten 7 GB okumak dakikalar sürebilir (sn)
 _ANSWER = 1800.0
@@ -100,6 +103,9 @@ class Gemma:
         self._no_card = False  # ekran kartıyla olmadı, yalnız işlemci
         self._closed = threading.Event()
         self._lock = threading.Lock()
+        self._starting = threading.Lock()
+        self._quick_lock = threading.Lock()
+        self._room, self._free = threading.Condition(), _CONTEXT
 
     def close(self) -> None:
         with self._lock:
@@ -121,7 +127,7 @@ class Gemma:
         self._key = secrets.token_urlsafe(24)
         command = [str(local.SERVER), "-m", str(self.file), "--host", "127.0.0.1", "--port", str(self._port)]
         # --no-ui, --offline: yalnız TrCraft kullansın, internete hiç çıkmasın
-        command += ["-c", str(_CONTEXT), "-np", "1", "--cache-ram", "0", "--jinja", "--no-ui", "--offline"]
+        command += ["-c", str(_CONTEXT), "-np", str(TOGETHER), "-kvu", "--cache-ram", "0", "--jinja", "--no-ui", "--offline"]
         if self._no_card:
             command += ["--device", "none"]
         flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if sys.platform == "win32" else 0
@@ -141,10 +147,14 @@ class Gemma:
             _tie(self._process)
             return self._process
 
-    def _start(self) -> None:
-        """Açar ve bir deneme çevirisi yaptırır. Ekran kartı sürücüsü sorun çıkarırsa yalnız işlemciyle açar."""
-        if self._process and self._process.poll() is None:
-            return
+    def _start(self) -> subprocess.Popen:
+        """Kapalıysa açar ve bir deneme çevirisi yaptırır; aynı anda gelenler aynı süreci kullanır."""
+        with self._starting:
+            process = self._process
+            return process if process and process.poll() is None else self._open()
+
+    def _open(self) -> subprocess.Popen:
+        """Ekran kartı sürücüsü sorun çıkarırsa yalnız işlemciyle açar."""
         while True:
             try:
                 process, until = self._launch(), time.monotonic() + _START
@@ -153,13 +163,20 @@ class Gemma:
                         raise ModelError(_FAILED)
                 if "oyun" not in self._ask(["New Game"])[0].lower():
                     raise ModelError(_FAILED)
-                return
+                return process
             except (OSError, http.client.HTTPException, ModelError) as e:
-                with self._lock:
-                    self._kill()
-                if self._no_card or self._closed.is_set():
-                    raise ModelError(_FAILED) from e
+                self._failed(self._process, e)
+
+    def _failed(self, process: subprocess.Popen | None, error: Exception) -> None:
+        """Bozulan süreci kapatır, sonraki yalnız işlemciyle açılır; o da bozulduysa ModelError."""
+        with self._lock:
+            if self._process is process:  # değilse aynı anda soran başka bir istek onu çoktan kapattı
+                self._kill()
+                if self._no_card:
+                    self._closed.set()  # öteki istekler yeniden açmayı denemesin
                 self._no_card = True
+            if self._closed.is_set():
+                raise ModelError(_FAILED) from error
 
     def _request(self, method: str, path: str, body: dict | None = None, timeout: float = 5) -> tuple[int, bytes]:
         # http.client: Windows'un vekil sunucu ayarlarına uğramaz
@@ -178,19 +195,36 @@ class Gemma:
         except (OSError, http.client.HTTPException):
             return False
 
+    @contextmanager
+    def _share(self, need: int) -> Iterator[None]:
+        """Ortak bağlamda yer açılana kadar bekletir; uzun satırlar aynı anda sorulup birbirini taşırmasın."""
+        need = min(need, _CONTEXT)
+        with self._room:
+            self._room.wait_for(lambda: self._free >= need)
+            self._free -= need
+        try:
+            yield
+        finally:
+            with self._room:
+                self._free += need
+                self._room.notify_all()
+
     def _ask(self, lines: list[str], first: int = 1) -> list[str]:
         """Aynı sayıda çeviri döndürür; gelmeyen satır boş kalır."""
+        size = sum(map(len, lines))
+        most = min(4000, 60 * len(lines) + size)
         body = {
             "messages": [
                 {"role": "system", "content": PROMPT},
                 {"role": "user", "content": "\n".join(f"{n}. {t}" for n, t in enumerate(lines, first))},
             ],
             "temperature": 0,
-            "max_tokens": min(4000, 60 * len(lines) + sum(map(len, lines))),
+            "max_tokens": most,
             "grammar": _grammar(first, len(lines)),
             "chat_template_kwargs": {"enable_thinking": False},
         }
-        status, raw = self._request("POST", "/v1/chat/completions", body, _ANSWER)
+        with self._share(500 + 8 * len(lines) + size // 2 + most):  # yönerge + satırlar + en uzun yanıt
+            status, raw = self._request("POST", "/v1/chat/completions", body, _ANSWER)
         if status >= 500:  # ekran kartının belleği yetmedi gibi: çökmüş sayılır
             raise ConnectionError(f"kod {status}")
         if status != 200:  # istek sığmadı: bu satırları küçük model çevirir
@@ -210,19 +244,16 @@ class Gemma:
     def _lines(self, lines: list[str]) -> list[str]:
         """Bir kez sorar; yan süreç çökerse bir kez de yalnız işlemciyle dener."""
         while True:
-            self._start()
+            process = self._start()
             try:
                 out = self._ask(lines)
             except (OSError, http.client.HTTPException) as e:
-                with self._lock:
-                    self._kill()
-                if self._no_card or self._closed.is_set():
-                    raise ModelError(_FAILED) from e
-                self._no_card = True
+                self._failed(process, e)
                 continue
             return [_PERCENT.sub(r"%\1", b) if _PERCENT.search(a) else b for a, b in zip(lines, out, strict=True)]
 
     def translate(self, texts: list[str]) -> list[str]:
+        """Aynı anda birkaç iş parçacığından çağrılabilir."""
         _stay_awake()
         out: list[str | None] = [_ready_made(t) for t in texts]
         todo = [i for i, done in enumerate(out) if done is None and len(texts[i]) <= _LONGEST and "\n" not in texts[i]]
@@ -238,7 +269,9 @@ class Gemma:
                     out[i] = lead + (_upper(done) if _MARK.sub("", line).isupper() else done) + tail
         left = [i for i, done in enumerate(out) if done is None]
         if left:
-            self._quick = self._quick or local.Model(self.folder)
-            for i, done in zip(left, self._quick.translate([texts[i] for i in left]), strict=True):
+            with self._quick_lock:
+                self._quick = self._quick or local.Model(self.folder)
+                small = self._quick.translate([texts[i] for i in left])
+            for i, done in zip(left, small, strict=True):
                 out[i] = done
         return out

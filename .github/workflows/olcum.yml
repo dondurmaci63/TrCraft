@@ -3,21 +3,17 @@ on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  indir:
-    runs-on: windows-latest
-    timeout-minutes: 40
+  zorla:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     env: {PYTHONUTF8: "1"}
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-python@v7
-        with: {python-version: "3.12"}
-      - run: python tools/olcum.py indir
-  ceviri:
-    runs-on: ubuntu-latest
-    timeout-minutes: 150
     strategy:
       fail-fast: false
-      matrix: {boy: [0, 1, 2]}
+      matrix:
+        include:
+          - {boy: 1, os: ubuntu-latest}
+          - {boy: 2, os: ubuntu-latest}
+          - {boy: 2, os: windows-latest}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7

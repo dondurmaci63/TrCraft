@@ -30,10 +30,14 @@ jobs:
           --collect-all UnityPy --collect-all TypeTreeGeneratorAPI --collect-all customtkinter
           --collect-all ctranslate2 --collect-all sentencepiece
           --add-binary "$env:pythonLocation/Lib/site-packages/sentencepiece.libs/*.dll;sentencepiece.libs"
-          --collect-submodules trcraft --add-data "trcraft/llama;trcraft/llama"
+          --collect-submodules trcraft
           --icon trcraft/simge.ico --add-data "trcraft/simge.ico;trcraft" --version-file surum.txt
           --exclude-module fmod_toolkit --exclude-module pyfmodex
           trcraft/__main__.py
+      # --add-data ile eklenince PyInstaller DLL'lerin birer kopyasını da _internal'a koyuyor
+      - name: Çalıştırıcıyı pakete koy
+        shell: pwsh
+        run: Copy-Item -Recurse trcraft/llama dist/TrCraft/_internal/trcraft/llama
       - name: Parçaları denetle
         shell: pwsh
         run: |
@@ -93,6 +97,7 @@ jobs:
       - name: Güncelleme denemesi
         run: |
           python -c "import shutil; shutil.make_archive('TrCraft', 'zip', 'dist', 'TrCraft')"
+          python tools/liste.py dist/TrCraft TrCraft.json
           python tests/windows_update.py dist/TrCraft TrCraft.zip
       - uses: actions/upload-artifact@v7
         with:
@@ -108,7 +113,9 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: yayin
-          path: TrCraft.zip
+          path: |
+            TrCraft.zip
+            TrCraft.json
           retention-days: 7
           if-no-files-found: error
 
@@ -131,5 +138,5 @@ jobs:
           tag="v$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' trcraft/__init__.py)"
           [ "$tag" != v ]
           if gh api "repos/$GH_REPO/releases/tags/$tag" --silent 2>/dev/null; then echo "$tag zaten yayında"; exit 0; fi
-          gh release create "$tag" TrCraft.zip --target "$GITHUB_SHA" --title "TrCraft ${tag#v}" \
+          gh release create "$tag" TrCraft.zip TrCraft.json --target "$GITHUB_SHA" --title "TrCraft ${tag#v}" \
             --notes "TrCraft.zip dosyasını indir, **Tümünü ayıkla** ile çıkar ve içindeki TrCraft.exe'yi aç. TrCraft zaten yüklüyse uygulamadaki **Güncelle** düğmesine basman yeter."
