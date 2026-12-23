@@ -6,7 +6,7 @@ yedekler, çevirir ve oyuna ekler. **Orijinale Döndür** düğmesi her şeyi es
 ## Kullanım
 
 1. [TrCraft.zip](https://github.com/dondurmaci63/TrCraft/releases/latest/download/TrCraft.zip) dosyasını indir, bir klasöre çıkar (**Tümünü ayıkla**) ve içindeki `TrCraft.exe` dosyasını aç; yanındaki `_internal` klasörü onunla kalmalı. Steam, Epic ve GOG oyunların solda listelenir; listede olmayan için **Oyun klasörü ekle**.
-2. **Ayarlar**'dan çeviriyi kimin yapacağını seç: **DeepL** (en doğal Türkçe, ücretsiz anahtar ister), **Google** (anahtarsız; DeepL anahtarını da yazarsan Google takılınca kalanları DeepL çevirir) ya da **Yerel** (bir kez yaklaşık 400 MB iner, sonra internetsiz çalışır).
+2. **Ayarlar**'dan çeviriyi kimin yapacağını seç: **DeepL** (en doğal Türkçe, ücretsiz anahtar ister), **Google** (anahtarsız; DeepL anahtarını da yazarsan Google takılınca kalanları DeepL çevirir) ya da **Yerel** (modeli bir kez iner, sonra internetsiz çalışır).
 3. Oyunu seç, **Türkçe Yap**'a bas. Oyunun dili İngilizce kalmalı, Türkçe onun yerine geçer.
 4. Beğenmediğin bir çeviri olursa **Çevirileri düzelt**'e bas, Türkçesini değiştir ve **Oyuna uygula** de.
 5. Yeni sürüm çıkınca soldaki **Güncelle** düğmesi kırmızı olur; bas, gerisini TrCraft yapar.
@@ -35,8 +35,20 @@ Godot ve RPG Maker VX Ace henüz desteklenmiyor.
 
 ## Yerel çeviri modeli
 
-[quickmt/quickmt-en-tr](https://huggingface.co/quickmt/quickmt-en-tr), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
-Model değiştirilmeden, doğrudan kendi sayfasından indirilir.
+TrCraft bilgisayarının belleğine (RAM) uygun modeli kendisi seçer ve bir kez indirir:
+
+| Bellek | Model | İndirme |
+| --- | --- | --- |
+| 16 GB ve üstü | Gemma 4 12B | 7,5 GB |
+| 12 GB | Gemma 4 E4B | 5,4 GB |
+| 8 GB | Gemma 4 E2B | 3,5 GB |
+| Daha az | quickmt-en-tr | 0,4 GB |
+
+Büyük model daha doğal çevirir ama yavaştır; büyük oyunlar saatler sürebilir. Durdurursan çevrilenler saklanır.
+
+- [Gemma 4](https://ai.google.dev/gemma), Google DeepMind, [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+- [quickmt/quickmt-en-tr](https://huggingface.co/quickmt/quickmt-en-tr), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- Gemma'yı çalıştıran program: [llama.cpp](https://github.com/ggml-org/llama.cpp), MIT. Paketin içindedir ve yalnız bu bilgisayardan erişilir.
 
 ## Geliştirme
 
@@ -44,9 +56,12 @@ Python 3.12 gerekir.
 
 ```
 pip install -r requirements.txt pytest
+python tools/calistirici.py
 python -m trcraft
 python -m pytest
 ```
+
+`calistirici.py` llama.cpp'yi getirir; o olmadan yalnız küçük yerel model çalışır.
 
 Her gönderimde GitHub Actions testleri Windows'ta çalıştırır ve `TrCraft` paketini üretir. `trcraft/__init__.py` içindeki
 sürüm numarası artmışsa paketi Releases'te yayınlar.

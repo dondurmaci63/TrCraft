@@ -237,8 +237,12 @@ def test_local_service_downloads_once_then_translates(bench):
         def translate(self, texts):
             return ["Yerel " + t for t in texts]
 
+        def close(self):
+            pass
+
     bench.patch.setattr(local, "download", download)
     bench.patch.setattr(local, "ready", lambda _f: bool(ready))
+    bench.patch.setattr(local, "usable", lambda _f: bool(ready))
     bench.patch.setattr(local, "Model", Model)
     (bench.data / "ayarlar.json").write_text('{"service": "local"}', "utf-8")
     bench.open()
@@ -394,3 +398,35 @@ def test_search_hides_rows(bench):
 
 def test_window_icon():
     assert ui.ICON.is_file() and os.path.getsize(ui.ICON) > 1000
+
+
+def test_small_model_is_enough_when_big_one_cannot_download(bench):
+    class Model:
+        def __init__(self, _folder):
+            pass
+
+        def translate(self, texts):
+            return ["Yerel " + t for t in texts]
+
+        def close(self):
+            pass
+
+    def download(*_):
+        raise local.ModelError("internet yok")
+
+    bench.patch.setattr(local, "download", download)
+    bench.patch.setattr(local, "ready", lambda _f: False)
+    bench.patch.setattr(local, "usable", lambda _f: True)
+    bench.patch.setattr(local, "Model", Model)
+    (bench.data / "ayarlar.json").write_text('{"service": "local"}', "utf-8")
+    bench.open()
+    bench.select()
+    bench.app.translate()
+    bench.until(lambda: not bench.app.busy and bench.app.backup.is_patched)
+    assert bench.text()["play"] == "Yerel Play the game"
+
+
+def test_time_left():
+    from trcraft.app import _left
+
+    assert [_left(s) for s in (5, 600, 3600, 5400)] == ["yaklaşık 1 dk kaldı", "yaklaşık 10 dk kaldı", "yaklaşık 1 sa kaldı", "yaklaşık 1 sa 30 dk kaldı"]

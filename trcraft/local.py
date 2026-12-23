@@ -1,6 +1,8 @@
-"""Bilgisayarda çalışan yerel çeviri: modeli indirme ve kullanma.
+"""Bilgisayarda çalışan yerel çeviri: modelleri indirme ve küçük modeli kullanma.
 
-Model: quickmt/quickmt-en-tr (CC-BY-4.0). translate.py bu modülü yalnız gerekince içeride yükler.
+Asıl çeviriyi Gemma 4 yapar (gemma.py, Apache-2.0); boyunu bilgisayarın belleği belirler. Küçük ve hızlı
+quickmt/quickmt-en-tr (CC-BY-4.0) hep iner: belleği yetmeyen bilgisayarda ve Gemma'nın bozduğu satırda o çevirir.
+translate.py bu modülü yalnız gerekince içeride yükler.
 """
 
 from __future__ import annotations
@@ -10,26 +12,57 @@ import http.client
 import os
 import re
 import shutil
+import sys
 import threading
 import urllib.error
 import urllib.request
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from .translate import TranslateError
 
-REVISION = "32ae64a2a1373c6057dac8d641cba8e10d0549c6"
-BASE_URL = f"https://huggingface.co/quickmt/quickmt-en-tr/resolve/{REVISION}"
-FILES = {  # ad: (boyut, sha256)
+if TYPE_CHECKING:
+    from .gemma import Gemma
+
+
+@dataclass(frozen=True)
+class Pack:
+    repo: str
+    revision: str
+    files: dict[str, tuple[int, str]]  # ad: (boyut, sha256)
+    mark: str  # indirme bitince yazılan dosya
+    ram: float = 0  # gereken toplam bellek (GiB)
+
+    @property
+    def url(self) -> str:
+        return f"{HOST}/{self.repo}/resolve/{self.revision}"
+
+
+HOST = "https://huggingface.co"
+QUICK = Pack("quickmt/quickmt-en-tr", "32ae64a2a1373c6057dac8d641cba8e10d0549c6", {
     "config.json": (223, "66edc5d58ceb812a41b4b784497001f815c35400884f40984b19de29e1bc3d69"),
     "model.bin": (401699775, "79394af8333ac9a41cda7813cd7e00c3c324e228aac34dcb7d03afce146ef5d2"),
     "source_vocabulary.json": (335254, "d4c23c0b330328199b2bc2dfed7eff3ae8b163314b0ee6d24f8a03f60687b55e"),
     "src.spm.model": (586127, "5c4b6f8bf657c61b0219015022eba70ae06f19c7ae4ac9bd7dbacdb9bafa2ea4"),
     "target_vocabulary.json": (407444, "e8ae340558f907c249f17fd82c002e742b3a0cebb96f2cd72561749cdbaee521"),
     "tgt.spm.model": (604393, "453f064230753d99aecab739b8de017e91836692acd2566812de6f96ffa83f26"),
-}
-SIZE = sum(size for size, _ in FILES.values())
-_DONE = ".tamam"
+}, ".tamam")  # fmt: skip
+# En iyisi başta. Eşikler, modelin yanında Windows'a da yer kalsın diye modelin kendisinden epey büyük.
+GEMMA = (
+    Pack("unsloth/gemma-4-12b-it-GGUF", "fc034cfff751157913579611efad8462ac1be606", {
+        "gemma-4-12b-it-Q4_K_M.gguf": (7121861440, "0a270ec9fe6b34f4a0d33992b6135117b484ebc4766ab76b51d4ae8c457e4c42"),
+    }, ".tamam-12b", 14.5),
+    Pack("unsloth/gemma-4-E4B-it-GGUF", "bfc15c382204943c3a8fff0c750b94ae2364d7a3", {
+        "gemma-4-E4B-it-Q4_K_M.gguf": (4977171584, "85a896a047553e842f25297ee5b031d64ff30147d9c4af17b1e4b394cd1fab87"),
+    }, ".tamam-e4b", 10),
+    Pack("unsloth/gemma-4-E2B-it-GGUF", "0314792d7f1f7e229411f620751375812bb9faf2", {
+        "gemma-4-E2B-it-Q4_K_M.gguf": (3106738272, "740185b21d22ceb83a11c3aa62ad5842ef32c70f6096d756bbee85a1e4ec34b8"),
+    }, ".tamam-e2b", 7),
+)  # fmt: skip
+SERVER = Path(__file__).with_name("llama") / ("llama-server.exe" if sys.platform == "win32" else "llama-server")
+LOG = "sunucu.txt"  # Gemma'nın çalıştırıcısının günlüğü
 _TRIES = 5  # hiç ilerlemeden üst üste denenecek en çok sayı
 _PAUSE = 2.0
 _SPARE = 50_000_000
@@ -47,14 +80,70 @@ class Stopped(Exception):
     """Kullanıcı vazgeçti."""
 
 
-def ready(folder: Path) -> bool:
+def memory() -> float:
+    """Bilgisayarın toplam belleği (GiB); öğrenilemezse 0."""
+    try:
+        if sys.platform != "win32":
+            return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
+        import ctypes
+
+        status = (ctypes.c_ulonglong * 8)()  # MEMORYSTATUSEX: ilk 4 bayt kendi boyu, ikinci sayı toplam bellek
+        status[0] = ctypes.sizeof(status)
+        return status[1] / 2**30 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)) else 0
+    except (OSError, ValueError, AttributeError):
+        return 0
+
+
+def strong() -> Pack | None:
+    """Bu bilgisayarın kaldırabileceği en iyi Gemma. Bellek yetmiyorsa ya da çalıştırıcı pakette yoksa None."""
+    have = memory()
+    return next((p for p in GEMMA if have >= p.ram), None) if SERVER.is_file() else None
+
+
+def _packs() -> list[Pack]:
+    best = strong()
+    return [QUICK, best] if best else [QUICK]
+
+
+def _complete(folder: Path, pack: Pack) -> bool:
     """Hızlı denetim: indirme bitmiş mi, boyutlar tutuyor mu? sha indirirken bakılır."""
     try:
-        if (folder / _DONE).read_text(encoding="utf-8").strip() != REVISION:
+        if (folder / pack.mark).read_text(encoding="utf-8").strip() != pack.revision:
             return False
-        return all((folder / name).stat().st_size == size for name, (size, _) in FILES.items())
+        return all((folder / name).stat().st_size == size for name, (size, _) in pack.files.items())
     except (OSError, ValueError):
         return False
+
+
+def ready(folder: Path) -> bool:
+    """Bu bilgisayara uygun her şey indi mi?"""
+    return all(_complete(folder, p) for p in _packs())
+
+
+def usable(folder: Path) -> bool:
+    """En azından küçük model çeviri yapabilir mi?"""
+    return _complete(folder, QUICK)
+
+
+def size_text(folder: Path | None = None) -> str:
+    """Bu bilgisayar için toplam boyut; klasör verilirse yalnız henüz inmemiş olan."""
+    total = sum(size for p in _packs() if not (folder and _complete(folder, p)) for size, _ in p.files.values())
+    return f"{total / 1e9:.1f} GB".replace(".", ",") if total >= 1e9 else f"{total / 1e6:.0f} MB"
+
+
+def tag(folder: Path, weak: bool = False) -> str:
+    """Önbellekteki ad: daha iyi modele geçince eski çeviriler kullanılmaz."""
+    best = None if weak else strong()
+    return f"local-{(best if best and _complete(folder, best) else QUICK).revision[:8]}"
+
+
+def load(folder: Path, weak: bool = False) -> Model | Gemma:
+    best = None if weak else strong()
+    if best and _complete(folder, best):
+        from .gemma import Gemma
+
+        return Gemma(folder, best)
+    return Model(folder)
 
 
 def _size(path: Path) -> int:
@@ -71,27 +160,30 @@ def _sha(path: Path) -> str:
 
 def download(folder: Path, progress: Callable[[float], None], cancel: threading.Event) -> None:
     """Eksik dosyaları indirip doğrular. Yarıda kalan `.part` dosyasından sürer."""
-    total = sum(size for size, _ in FILES.values())
+    packs = [p for p in _packs() if not _complete(folder, p)]
+    total = sum(size for p in packs for size, _ in p.files.values())
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / _DONE).unlink(missing_ok=True)
-        have = sum(min(max(_size(folder / n), _size(folder / f"{n}.part")), s) for n, (s, _) in FILES.items())
-        if shutil.disk_usage(folder).free < total - have + _SPARE:
-            raise ModelError(f"Diskte yer yetmiyor: model için yaklaşık {(total - have + _SPARE) // 1_000_000} MB boş yer gerekli.")
+        for p in packs:
+            (folder / p.mark).unlink(missing_ok=True)
+        have = sum(min(max(_size(folder / n), _size(folder / f"{n}.part")), s) for p in packs for n, (s, _) in p.files.items())
+        if shutil.disk_usage(folder).free < (need := total - have + _SPARE):
+            raise ModelError(f"Diskte yer yetmiyor: model için yaklaşık {need // 1_000_000} MB boş yer gerekli.")
         done = 0
-        for name, (size, sha) in FILES.items():
-            if cancel.is_set():
-                raise Stopped
-            target, part = folder / name, folder / f"{name}.part"
-            if _size(target) != size or _sha(target) != sha:
-                _fetch(f"{BASE_URL}/{name}", part, size, lambda got: progress((done + got) / total), cancel)
-                if _sha(part) != sha:
-                    part.unlink()
-                    raise ModelError(_BROKEN)
-                os.replace(part, target)
-            done += size
-            progress(done / total)
-        (folder / _DONE).write_text(REVISION, encoding="utf-8")
+        for p in packs:
+            for name, (size, sha) in p.files.items():
+                if cancel.is_set():
+                    raise Stopped
+                target, part = folder / name, folder / f"{name}.part"
+                if _size(target) != size or _sha(target) != sha:
+                    _fetch(f"{p.url}/{name}", part, size, lambda got: progress((done + got) / total), cancel)
+                    if _sha(part) != sha:
+                        part.unlink()
+                        raise ModelError(_BROKEN)
+                    os.replace(part, target)
+                done += size
+                progress(done / total)
+            (folder / p.mark).write_text(p.revision, encoding="utf-8")
     except OSError as e:
         raise ModelError(_DISK) from e
 
@@ -153,8 +245,10 @@ def _fetch(url: str, part: Path, size: int, progress: Callable[[int], None], can
 def remove(folder: Path) -> None:
     """Yalnız modelin kendi dosyalarını siler; klasör boşaldıysa onu da."""
     try:
-        for name in (_DONE, *FILES, *(f"{n}.part" for n in FILES)):
-            (folder / name).unlink(missing_ok=True)
+        for p in (QUICK, *GEMMA):
+            for name in (p.mark, *p.files, *(f"{n}.part" for n in p.files)):
+                (folder / name).unlink(missing_ok=True)
+        (folder / LOG).unlink(missing_ok=True)
     except OSError as e:
         raise ModelError("Model dosyalarını silemedim. TrCraft'ı kapatıp açtıktan sonra tekrar dene.") from e
     try:
@@ -246,8 +340,20 @@ def _is_garbage(source: str, out: str) -> bool:
     return not out.strip() or len(out) > max(6 * len(source), 20) or bool(repeat.search(out) and not repeat.search(source))
 
 
+def _ready_made(text: str) -> str | None:
+    """Modele sormaya gerek olmayan metin: bilinen menü yazısı, harfsiz satır, HP/XP gibi kısaltma."""
+    term = _term(text)
+    if term is not None:
+        return term
+    core = text.strip()
+    letters = _MARK.sub("", core)
+    if not any(c.isalpha() for c in letters) or (letters.isupper() and len(core) <= 3 and core.isalpha()):
+        return text
+    return None
+
+
 class Model:
-    """İndirilen modelle İngilizceden Türkçeye çevirir."""
+    """Küçük modelle (quickmt) İngilizceden Türkçeye çevirir."""
 
     def __init__(self, folder: Path):
         try:
@@ -269,6 +375,9 @@ class Model:
             )
         except Exception as e:  # eksik DLL, bozuk dosya, yetmeyen bellek...
             raise ModelError(_LOAD) from e
+
+    def close(self) -> None:
+        pass  # Gemma ile aynı arayüz; bu model bu programın içinde çalışır
 
     def _pieces(self, text: str) -> list[str]:
         return self._source.encode(text, out_type=str)
@@ -323,17 +432,12 @@ class Model:
         plans: list[tuple[int, bool, str, list[str], str]] = []  # (sıra, hepsi büyük, baş, parçalar, son)
         jobs: dict[str, str] = {}
         for i, text in enumerate(texts):
-            term = _term(text)
-            if term is not None:
-                out[i] = term
+            known = _ready_made(text)
+            if known is not None:
+                out[i] = known
                 continue
             core = text.strip()
-            letters = _MARK.sub("", core)
-            if not any(c.isalpha() for c in letters):
-                continue
-            shout = letters.isupper()
-            if shout and len(core) <= 3 and core.isalpha():  # HP, XP, FPS
-                continue
+            shout = _MARK.sub("", core).isupper()
             lead, tail = text[: len(text) - len(text.lstrip())], text[len(text.rstrip()) :]
             if shout:
                 core = re.sub(r"[^\W\d_]", lambda m: m.group().upper(), core.lower(), count=1)

@@ -18,8 +18,12 @@ class Server:
         self.ranges, self.cut, self.no_range = [], 0, False
 
 
+def pack(data, mark, ram=0):
+    return local.Pack("a/b", "abcdef0123", {n: (len(d), hashlib.sha256(d).hexdigest()) for n, d in data.items()}, mark, ram)
+
+
 @pytest.fixture
-def server(monkeypatch):
+def server(monkeypatch, tmp_path):
     state = Server()
 
     class Handler(BaseHTTPRequestHandler):
@@ -45,8 +49,9 @@ def server(monkeypatch):
 
     http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=http.serve_forever, daemon=True).start()
-    monkeypatch.setattr(local, "BASE_URL", f"http://127.0.0.1:{http.server_port}")
-    monkeypatch.setattr(local, "FILES", {n: (len(d), hashlib.sha256(d).hexdigest()) for n, d in DATA.items()})
+    monkeypatch.setattr(local, "HOST", f"http://127.0.0.1:{http.server_port}")
+    monkeypatch.setattr(local, "QUICK", pack(DATA, ".tamam"))
+    monkeypatch.setattr(local, "SERVER", tmp_path / "yok")
     monkeypatch.setattr(local, "_PAUSE", 0)
     monkeypatch.setenv("no_proxy", "127.0.0.1")
     yield state
@@ -82,7 +87,7 @@ def test_download_resumes_by_itself(server, tmp_path, no_range):
 
 
 def test_download_gives_up_when_nothing_arrives(server, tmp_path, monkeypatch):
-    monkeypatch.setattr(local, "BASE_URL", "http://127.0.0.1:1")
+    monkeypatch.setattr(local, "HOST", "http://127.0.0.1:1")
     with pytest.raises(local.ModelError, match="indiremedim"):
         get(tmp_path)
 
@@ -249,8 +254,11 @@ def fake_model(monkeypatch, tmp_path):
             batches.append(len(texts))
             return ["Y" + t for t in texts]
 
+        def close(self):
+            pass
+
     monkeypatch.setattr(local, "Model", Model)
-    monkeypatch.setattr(local, "ready", lambda folder: True)
+    monkeypatch.setattr(local, "usable", lambda folder: True)
     return loaded, batches
 
 
@@ -259,10 +267,10 @@ def test_local_engine_uses_small_batches_and_own_cache(fake_model, tmp_path):
     many = [f"Line {'a' * i}" for i in range(1, 80)]
     t = translate.Translator(tmp_path / "c.db", "local", model=tmp_path)
     assert t.translate(many) == ["Y" + m for m in many]
-    assert max(batches) <= 32 and len(loaded) == 1
+    assert max(batches) <= 16 and len(loaded) == 1
     batches.clear()
     assert t.translate(many[:3]) == ["Y" + m for m in many[:3]] and not batches
-    assert t._db.execute("SELECT k FROM ceviri").fetchone()[0].startswith(f"local-{local.REVISION[:8]}|")
+    assert t._db.execute("SELECT k FROM ceviri").fetchone()[0].startswith(f"local-{local.QUICK.revision[:8]}|")
 
 
 def test_local_engine_needs_model(tmp_path):

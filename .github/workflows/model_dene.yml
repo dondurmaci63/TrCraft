@@ -5,37 +5,16 @@ permissions:
 jobs:
   dene:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {ad: g4e4b, ara: gemma-4-E4B-it-GGUF, dosya: "Q4_K_M.gguf$"}
-          - {ad: g4e2b, ara: gemma-4-E2B-it-GGUF, dosya: "Q4_K_M.gguf$"}
-          - {ad: hy7, ara: Hy-MT2-7B-GGUF, dosya: "Q4_K_M.gguf$"}
-          - {ad: g4b12, ara: gemma-4-12B-it-GGUF, dosya: "Q4_K_M.gguf$"}
+        boy: [0, 1, 2]
     steps:
       - uses: actions/checkout@v7
-      - env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -x
-          gh release view b13660 -R ggml-org/llama.cpp --json assets --jq '.assets[]|.name+" "+(.size|tostring)'
-          gh release download b13660 -R ggml-org/llama.cpp -p '*bin-ubuntu-x64.tar.gz' -O l.tgz
-          mkdir l && tar xf l.tgz -C l
-          test -n "$(find l -name llama-server)"
-          python3 - "${{ matrix.ara }}" "${{ matrix.dosya }}" <<'P' > adres.txt
-          import json, re, sys, urllib.request
-          get = lambda u: json.load(urllib.request.urlopen(u, timeout=60))
-          for m in get(f"https://huggingface.co/api/models?search={sys.argv[1]}&sort=downloads&direction=-1&limit=10"):
-              info = get(f"https://huggingface.co/api/models/{m['id']}?blobs=true")
-              for f in info["siblings"]:
-                  if re.search(sys.argv[2], f["rfilename"]) and not info.get("gated"):
-                      lic = [t for t in info["tags"] if t.startswith("license")]
-                      print("@@DOSYA", m["id"], info["sha"], f["rfilename"], f["size"], (f.get("lfs") or {}).get("sha256"), lic, file=sys.stderr)
-                      print(f"https://huggingface.co/{m['id']}/resolve/{info['sha']}/{f['rfilename']}")
-                      sys.exit()
-          sys.exit("bulunamadı")
-          P
-          curl -sSfL --retry 5 -o model.gguf "$(cat adres.txt)"
-          python3 tools/model_dene.py "$(find l -name llama-server)" model.gguf
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -q -r requirements.txt
+      - run: python tools/calistirici.py
+      - run: python tools/model_dene.py ${{ matrix.boy }}

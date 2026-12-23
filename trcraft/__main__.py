@@ -29,8 +29,14 @@ def check(model: str = "") -> None:
         if not local.ready(Path(model)):
             local.download(Path(model), lambda _f: None, threading.Event())
         texts = ["New Game", "Resume", "Welcome, ninja! Press {0} to jump.", "{0} lives left", "ENGINE ROOM", "You did it. Impressive."]
-        out = local.Model(Path(model)).translate(texts)
-        Path(model, "deneme.txt").write_text("\n".join(f"{a} => {b}" for a, b in zip(texts, out, strict=True)), "utf-8")
+        small = local.load(Path(model), weak=True).translate(texts)
+        engine = local.load(Path(model))
+        out = engine.translate(texts)
+        rows = [f"{a} => {b}  (küçük model: {c})" for a, b, c in zip(texts, out, small, strict=True)]
+        Path(model, "deneme.txt").write_text("\n".join([local.tag(Path(model)), *rows]), "utf-8")
+        engine.close()
+        assert small[0] == "Yeni Oyun" and "{0}" in small[2]
+        assert local.strong() and not isinstance(engine, local.Model)
         assert out[0] == "Yeni Oyun" and "{0}" in out[2] and "{0}" in out[3]
 
 
@@ -58,7 +64,7 @@ if __name__ == "__main__":
         import traceback
 
         with open("denetim.txt", "w", encoding="utf-8") as report:
-            faulthandler.dump_traceback_later(100, file=report)  # takılırsa nerede takıldığı görünsün
+            faulthandler.dump_traceback_later(1800 if sys.argv[2:] else 100, file=report)  # takılırsa nerede takıldığı görünsün
             try:
                 check(*sys.argv[2:])
             except Exception:

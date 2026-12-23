@@ -21,6 +21,7 @@ from . import protect
 
 if TYPE_CHECKING:  # local.py bu modülü kullanır; çalışırken yalnız gerekince yüklenir
     from . import local
+    from .gemma import Gemma
     from .corrections import Corrections
 
 # Ücretsiz ve Pro anahtarların adresi ayrı. ":fx" ile biten anahtar ücretsiz hesabındır.
@@ -117,7 +118,8 @@ _TO_DEEPL = "Google Çeviri takıldı, kalan metinleri DeepL çevirdi."
 _FELL_BACK = "İnternetteki servise ulaşamadım, kalan metinleri bilgisayarındaki yerel çeviri çevirdi."
 _NO_MODEL = "Yerel çeviri modeli henüz inmemiş. Önce ayarlardan indir."
 _DEEPL_BATCH = 50  # DeepL bir istekte en çok bu kadar metin alır
-_LOCAL_BATCH = 32  # küçük parça: vazgeçme çabuk olsun
+_LOCAL_BATCH = 16  # küçük parça: ilerleme sık kaydedilsin
+_WEAKER = "Güçlü yerel model bu bilgisayarda açılamadı, metinleri küçük yerel model çevirdi. Büyük programları kapatıp yeniden deneyebilirsin."
 
 
 def _unreachable(error: TranslateError) -> bool:
@@ -167,7 +169,8 @@ class Translator:
         self.model, self.corrections = model, corrections
         if engine == "local" and not self._model_ready():
             raise TranslateError(_NO_MODEL)
-        self._local_model: local.Model | None = None
+        self._local_model: local.Model | Gemma | None = None
+        self._weak = False  # güçlü yerel model çalışmadı, küçüğüyle sürülüyor
         self._model_lock = threading.Lock()
         self._offline = False
         self.notes: list[str] = []
@@ -184,6 +187,9 @@ class Translator:
         with self._lock:
             self._closed = True
             self._db.close()
+            model = self._local_model
+        if model:
+            model.close()  # çalışan çeviri de hemen kesilir
 
     def _remember(self, engine: str, texts: list[str], out: list[str]) -> None:
         """Her parça biter bitmez kaydedilir; iş yarıda kalırsa aynı metin için yeniden hak harcanmaz."""
@@ -223,7 +229,8 @@ class Translator:
                     if not self._offline:  # kalan parçalar servisi bir daha beklemez
                         self._offline = True
                         self.notes.append(_FELL_BACK)
-        return self._local_tag(), self._local(chunk, cancel)
+        out = self._local(chunk, cancel)
+        return self._local_tag(), out  # adı sonra sorulur: arada küçük modele geçilmiş olabilir
 
     def _online(self, chunk: list[str]) -> tuple[str, list[str]]:
         if self.engine == "deepl":
@@ -277,12 +284,12 @@ class Translator:
             return False
         from . import local
 
-        return local.ready(self.model)
+        return local.usable(self.model)
 
     def _local_tag(self) -> str:
         from . import local
 
-        return f"local-{local.REVISION[:8]}"
+        return local.tag(self.model, self._weak)
 
     def _local(self, texts: list[str], cancel: threading.Event) -> list[str]:
         from . import local
@@ -292,10 +299,27 @@ class Translator:
             with self._model_lock:  # model bir kez yüklenir, aynı anda tek iş yapar
                 if cancel.is_set():
                     raise Cancelled
-                if self._local_model is None:
-                    self._local_model = local.Model(self.model)
-                out += self._local_model.translate(texts[i : i + _LOCAL_BATCH])
+                part = texts[i : i + _LOCAL_BATCH]
+                try:
+                    out += self._load(local).translate(part)
+                except TranslateError:
+                    if cancel.is_set() or self._closed:
+                        raise Cancelled from None
+                    if self._local_model is None or isinstance(self._local_model, local.Model):
+                        raise
+                    self._local_model.close()
+                    self._local_model, self._weak = None, True
+                    self._note(_WEAKER)
+                    out += self._load(local).translate(part)
         return out
+
+    def _load(self, local) -> local.Model | Gemma:
+        with self._lock:
+            if self._closed:
+                raise Cancelled
+            if self._local_model is None:
+                self._local_model = local.load(self.model, self._weak)
+            return self._local_model
 
     def _deepl(self, texts: list[str]) -> list[str] | None:
         """Karakter hakkı dolduysa None."""
@@ -350,7 +374,7 @@ class Translator:
                 if row:
                     done[t] = row[0]
                     break
-        limits = {"deepl": (6000, _DEEPL_BATCH, 4), "local": (4000, _LOCAL_BATCH, 1)}
+        limits = {"deepl": (6000, _DEEPL_BATCH, 4), "local": (2500, _LOCAL_BATCH, 1)}
         max_chars, max_items, workers = limits.get(self.engine, (4000, 100, 4))
         chunks: list[list[str]] = []
         size = 0

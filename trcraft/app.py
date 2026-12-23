@@ -7,6 +7,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import traceback
 import webbrowser
 from collections.abc import Callable
@@ -92,6 +93,12 @@ def friendly(error: BaseException) -> str:
     if isinstance(error, OSError):
         return f"Dosya okunamadı ya da yazılamadı: {error.strerror or error}"
     return "Beklenmedik bir hata oldu. Ayrıntısı hata.txt dosyasına yazıldı."
+
+
+def _left(seconds: float) -> str:
+    minutes = max(1, round(seconds / 60))
+    hours, rest = divmod(minutes, 60)
+    return "yaklaşık " + " ".join([f"{hours} sa"] * bool(hours) + [f"{rest} dk"] * bool(rest)) + " kaldı"
 
 
 class App(ctk.CTk):
@@ -443,14 +450,14 @@ class App(ctk.CTk):
         assert self.game
         self.translate(not self.settings.letters.get(str(self.game.path), False))
 
-    def translate(self, simple: bool | None = None) -> None:
-        """simple verilmezse Türkçe harflerin görünüp görünmeyeceğine uygulama bakar."""
+    def translate(self, simple: bool | None = None, small: bool = False) -> None:
+        """simple verilmezse Türkçe harflerin görünüp görünmeyeceğine uygulama bakar. small: büyük model inemedi, küçüğü yeter."""
         assert self.found and self.backup and self.game
         rels, backup, game = self._chosen(), self.backup, self.game
         if self.busy or not rels:
             return
-        if self.settings.engine == "local" and not local.ready(self.model):
-            self._get_model(lambda: self.translate(simple))
+        if self.settings.engine == "local" and not (local.usable if small else local.ready)(self.model):
+            self._get_model(lambda: self.translate(simple, small=True))
             return
         if self.found.risk.anticheat and not self._ask(
             f"Bu oyunda hile koruması var: {self.found.risk.anticheat}.\n\nDosyaları değişmiş bir oyunla çevrim içi oynarsan "
@@ -480,8 +487,16 @@ class App(ctk.CTk):
 
         self._show("Başlıyorum…", primary=("Durdur", stop), bar=0)
 
+        started = time.monotonic()
+
         def progress(f: float, text: str) -> None:
             stage = f"Türkçeye çevriliyor…  %{int(f * 100)}" if f < 0.85 else "Oyuna ekleniyor…"
+            spent = time.monotonic() - started
+            if f < 0.85 and service == "local":
+                if f <= 0.02:
+                    stage = "Yerel çeviri modeli açılıyor, birkaç dakika sürebilir…"
+                elif spent > 30:
+                    stage += f"  ·  {_left(spent * (0.85 - f) / (f - 0.02))}\nDurdurursan çevrilenler saklanır, sonra kaldığı yerden sürer."
 
             def draw() -> None:
                 if self.busy:
@@ -588,7 +603,7 @@ class App(ctk.CTk):
 
     def _get_model(self, then: Callable[[], None] | None = None) -> None:
         """Yerel çeviriyi bir kez indirir. `then` verilirse bitince oyunun ekranına dönüp onu çağırır."""
-        size = f"{local.SIZE / 1e6:.0f} MB"
+        size = local.size_text(self.model)
         label = f"Yerel çeviri indiriliyor ({size}, yalnız bir kez)…"
         cancel, progress, finished = self._download_screen("Yerel çeviri", label, label)
 
@@ -602,6 +617,10 @@ class App(ctk.CTk):
         def work() -> Callable[[], None]:
             try:
                 local.download(self.model, progress, cancel)
+            except local.ModelError:
+                if then and local.usable(self.model):  # internet ya da yer yok: elindeki küçük modelle çevirir
+                    return resume
+                raise
             except local.Stopped:
                 return lambda: finished("İndirmeyi durdurdun. Tekrar başlatırsan kaldığı yerden devam eder.", DIM)
             if then:
@@ -706,9 +725,8 @@ class App(ctk.CTk):
             key.insert(0, self.settings.deepl_key)
         key_link = ctk.CTkButton(extra, text="DeepL anahtarımı aç", command=lambda: webbrowser.open(KEY_URL), **link)
         credit = ctk.CTkButton(
-            extra, text="Çeviri modeli: quickmt-en-tr (CC BY 4.0)", command=lambda: webbrowser.open(MODEL_URL), **link
+            extra, text="Modeller: Gemma 4 (Apache 2.0), quickmt-en-tr (CC BY 4.0)", command=lambda: webbrowser.open(MODEL_URL), **link
         )
-        size = f"{local.SIZE / 1e6:.0f} MB"
 
         def drop() -> None:
             if self.busy:
@@ -721,7 +739,7 @@ class App(ctk.CTk):
             else:
                 describe()
 
-        delete = ctk.CTkButton(extra, text=f"İndirileni sil ({size} yer açar)", command=drop, **link)
+        delete = ctk.CTkButton(extra, text=f"İndirileni sil ({local.size_text()} yer açar)", command=drop, **link)
 
         usage = ctk.CTkLabel(extra, text="", font=(FONT, 13), text_color=DIM)
 
@@ -758,8 +776,12 @@ class App(ctk.CTk):
                 show_key()
             else:
                 here = local.ready(self.model)
-                text = "Çeviriyi bilgisayarın yapar: hesap, anahtar ve internet gerekmez. Türkçesi DeepL kadar doğal değildir. "
-                about.configure(text=text + ("İndirildi, kullanıma hazır." if here else f"Bir kez {size} indirilir."))
+                text = "Çeviriyi bilgisayarın yapar: hesap, anahtar ve internet gerekmez. "
+                if local.strong():
+                    text += "Yapay zekâ modelini belleğine göre TrCraft seçer; doğal çevirir ama yavaştır, büyük oyunlar saatler sürebilir. "
+                else:
+                    text += "Hızlıdır ama Türkçesi o kadar doğal değildir. "
+                about.configure(text=text + ("İndirildi, kullanıma hazır." if here else f"Bir kez {local.size_text(self.model)} indirilir."))
                 credit.pack(anchor="w")
                 if here:
                     delete.pack(anchor="w")

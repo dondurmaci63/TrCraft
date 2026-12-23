@@ -7,7 +7,7 @@ permissions:
 jobs:
   exe:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 90
     env:
       PYTHONUTF8: "1"
     steps:
@@ -17,6 +17,10 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements.txt pytest pyinstaller==6.22.3
+      # Gemma'yı çalıştıran llama.cpp; sürümü ve özeti sabit
+      - name: Çalıştırıcıyı hazırla
+        shell: pwsh
+        run: python tools/calistirici.py
       - run: python -m pytest -q
       - run: python tools/surum.py surum.txt
       # --onedir: tek dosya her açılışta kendini geçici klasöre açıyor (ölçüm: 2-7 sn yerine 0,5 sn)
@@ -26,7 +30,7 @@ jobs:
           --collect-all UnityPy --collect-all TypeTreeGeneratorAPI --collect-all customtkinter
           --collect-all ctranslate2 --collect-all sentencepiece
           --add-binary "$env:pythonLocation/Lib/site-packages/sentencepiece.libs/*.dll;sentencepiece.libs"
-          --collect-submodules trcraft
+          --collect-submodules trcraft --add-data "trcraft/llama;trcraft/llama"
           --icon trcraft/simge.ico --add-data "trcraft/simge.ico;trcraft" --version-file surum.txt
           --exclude-module fmod_toolkit --exclude-module pyfmodex
           trcraft/__main__.py
@@ -48,13 +52,20 @@ jobs:
       - name: Yerel çeviriyi dene
         shell: pwsh
         run: |
-          $p = Start-Process dist/TrCraft/TrCraft.exe --check, yerel -PassThru
-          $done = $p.WaitForExit(600000)
+          # Türkçe harfli klasör: gerçek bilgisayarda kullanıcı adında olabiliyor
+          New-Item -ItemType Directory -Force yerel | Out-Null
+          New-Item -ItemType Junction "Ömer ğış" -Target "$PWD\yerel" | Out-Null
+          Get-PSDrive C, D | Format-Table Name, Free
+          $p = Start-Process dist/TrCraft/TrCraft.exe '--check "Ömer ğış"' -PassThru
+          $done = $p.WaitForExit(2400000)
           if (-not $done) { $p.Kill($true); $p.WaitForExit() }
           if (Test-Path denetim.txt) { Get-Content denetim.txt -Encoding utf8 }
           if (-not $done) { throw "Yerel çeviri bitmedi" }
+          if (Test-Path yerel/sunucu.txt) { Get-Content yerel/sunucu.txt -Encoding utf8 | Select-Object -Last 60 }
           if (Test-Path yerel/deneme.txt) { Get-Content yerel/deneme.txt -Encoding utf8 }
           if ($p.ExitCode -ne 0) { throw "Yerel çeviri başarısız: $($p.ExitCode)" }
+          Start-Sleep 2
+          if (Get-Process llama-server -ErrorAction SilentlyContinue) { throw "llama-server açık kaldı" }
       # sunucuda C: ve D: gerçek zamanlı taramadan muaf; elle tarama bunu dinlemiyor (EICAR ile doğrulanıyor)
       - name: Windows Defender taraması
         shell: pwsh
