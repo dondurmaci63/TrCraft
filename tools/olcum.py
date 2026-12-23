@@ -99,4 +99,38 @@ def zorla(boy):
         say("günlük", [l[:200] for l in log.splitlines() if re.search(r"failed|error|purg|clear|truncat", l, re.I)][:20])
 
 
-zorla(int(sys.argv[1]))
+def kiyas(boy):
+    """Aynı makinede: tek parça / 200 harf / 400 harf / dilbilgisi kuralı olmadan."""
+    from trcraft import gemma, translate
+
+    pack = local.GEMMA[boy]
+    folder = Path("m").absolute()
+    folder.mkdir()
+    local.GEMMA = (pack,)
+    local.memory = lambda: 64
+    local.download(folder, lambda f: None, threading.Event())
+    words = [t for t in TEXTS if "{" not in t and not t.isupper()]
+    long = [" ".join(words[k:] + words[:k])[:n] for k, n in ((0, 900), (3, 1500), (9, 1500), (15, 1500))]
+    real = gemma.Gemma._request
+
+    def free(self, method, path, body=None, timeout=5):
+        if body:
+            body.pop("grammar")
+        return real(self, method, path, body, timeout)
+
+    for tur in range(2):
+        for label, piece, request in (("tek", 10**9, real), ("200", 200, real), ("400", 400, real), ("200 kuralsız", 200, free)):
+            gemma._PIECE, gemma.Gemma._request = piece, request
+            db = Path(f"{label}{tur}.db").absolute()
+            t = translate.Translator(db, "local", model=folder)
+            t.translate(["Warm up the engine please."])
+            start = time.monotonic()
+            out = t.translate(long)
+            say(f"{label}: {time.monotonic() - start:.1f} sn", [(len(a), len(b or "")) for a, b in zip(long, out)], t.notes)
+            t.close()
+            log = (folder / local.LOG).read_text(errors="replace").splitlines()
+            for line in [l for l in log if re.search(r"eval time|graphs reused|sampl", l)][-14:]:
+                say("  ", line[:170])
+
+
+kiyas(int(sys.argv[1]))
