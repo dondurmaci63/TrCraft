@@ -193,6 +193,10 @@ _TERMS = {
     "loading": "Yükleniyor", "saving": "Kaydediliyor", "locked": "Kilitli", "unlocked": "Açıldı", "skip": "Atla",
     "select": "Seç", "close": "Kapat", "open": "Aç", "multiplayer": "Çok Oyunculu", "single player": "Tek Oyunculu",
     "singleplayer": "Tek Oyunculu", "online": "Çevrimiçi", "offline": "Çevrimdışı", "new": "Yeni",
+    "legacy levels": "Eski Seviyeler", "hard mode": "Zor Mod", "easy mode": "Kolay Mod", "normal mode": "Normal Mod",
+    "double jump": "Çift Zıplama", "total stars": "Toplam Yıldız", "total time": "Toplam Süre", "best time": "En İyi Süre",
+    "rebind keyboard": "Klavye Tuşlarını Değiştir", "rebind controller": "Kol Tuşlarını Değiştir",
+    "flash intensity": "Parlama Şiddeti", "special thanks": "Özel Teşekkürler", "boss rush": "Boss Maratonu",
 }  # fmt: skip
 _TERM = re.compile(r"(\s*)(.*?)((?:\.\.\.|…|[:!])*\s*)", re.S)
 _SENTENCE_END = re.compile(r"""[.!?…]+["'”’)\]]*(\s+)""")

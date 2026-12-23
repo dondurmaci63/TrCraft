@@ -28,8 +28,18 @@ _GRACE = 10  # bir parça hata verince yoldaki öbür isteklerin beklendiği en 
 DEEPL_HOSTS = ("https://api-free.deepl.com", "https://api.deepl.com")
 
 
-# Tek başına anlamı belirsiz sözcüklerin o oyundaki doğru karşılığı
-_FIXES = {"10 second ninja x": {"deck": "güverte"}}  # gemi güvertesi, kart destesi değil
+# Tek başına anlamı belirsiz yazıların o oyundaki doğru karşılığı. Bu oyun bir gemide geçiyor.
+_FIXES = {
+    "10 second ninja x": {
+        "deck": "güverte",
+        "engine room": "makine dairesi",
+        "We need to get to the engine room and stop this.": "Makine dairesine gidip bunu durdurmalıyız.",
+        "You been to the engine room yet?": "Makine dairesine uğradın mı?",
+        "Legacy Levels": "Eski Seviyeler",
+        "Three star all Legacy levels.": "Tüm Eski Seviyelerde üç yıldız al.",
+        "costume dept.": "kostüm bölümü",
+    }
+}
 
 
 class TranslateError(Exception):
@@ -50,7 +60,7 @@ class _HTTPFailure(TranslateError):
         self.code = code
 
 
-def _post(url: str, data: bytes, headers: dict[str, str], waits: tuple[float, ...] = (2, 5, 15)) -> bytes:
+def _post(url: str, data: bytes | None, headers: dict[str, str], waits: tuple[float, ...] = (2, 5, 15)) -> bytes:
     """Geçici hatalarda bekleyip yeniden dener."""
     for pause in (*waits, None):
         try:
@@ -102,14 +112,42 @@ def _from_xml(text: str) -> str:
 
 
 _BAD_KEY = "DeepL anahtarın kabul edilmedi. Ayarlardan kontrol et."
+_QUOTA = "DeepL'in karakter hakkı doldu, kalan metinleri Google Çeviri çevirdi."
+_TO_DEEPL = "Google Çeviri takıldı, kalan metinleri DeepL çevirdi."
 _FELL_BACK = "İnternetteki servise ulaşamadım, kalan metinleri bilgisayarındaki yerel çeviri çevirdi."
 _NO_MODEL = "Yerel çeviri modeli henüz inmemiş. Önce ayarlardan indir."
+_DEEPL_BATCH = 50  # DeepL bir istekte en çok bu kadar metin alır
 _LOCAL_BATCH = 32  # küçük parça: vazgeçme çabuk olsun
 
 
 def _unreachable(error: TranslateError) -> bool:
     """Bağlantı yok ya da servis meşgul/arızalı. Yanlış anahtar gibi hatalar sayılmaz."""
     return isinstance(error, _Unreachable) or (isinstance(error, _HTTPFailure) and (error.code == 429 or error.code >= 500))
+
+
+def _usable(key: str) -> bool:
+    return bool(key) and key.isascii() and key.isprintable()
+
+
+def _deepl_hosts(key: str) -> tuple[str, ...]:
+    return DEEPL_HOSTS if key.endswith(":fx") else DEEPL_HOSTS[::-1]
+
+
+def deepl_usage(key: str) -> tuple[int, int] | None:
+    """(kullanılan, toplam) karakter; öğrenilemezse None. Sormak hak harcamaz."""
+    if not _usable(key):
+        return None
+    for host in _deepl_hosts(key):
+        try:
+            raw = _post(f"{host}/v2/usage", None, {"Authorization": f"DeepL-Auth-Key {key}", "User-Agent": "TrCraft"}, ())
+            usage = json.loads(raw)
+            return int(usage["character_count"]), int(usage["character_limit"])
+        except _HTTPFailure as e:
+            if e.code not in (401, 403):
+                return None
+        except (TranslateError, ValueError, KeyError, TypeError):
+            return None
+    return None
 
 
 class Translator:
@@ -123,7 +161,7 @@ class Translator:
         model: Path | None = None,
         corrections: Corrections | None = None,
     ):
-        if engine == "deepl" and not (key and key.isascii() and key.isprintable()):
+        if engine == "deepl" and not _usable(key):
             raise TranslateError(_BAD_KEY)
         self.engine, self.source, self.key, self.game = engine, source, key, game
         self.model, self.corrections = model, corrections
@@ -133,8 +171,9 @@ class Translator:
         self._model_lock = threading.Lock()
         self._offline = False
         self.notes: list[str] = []
-        self._hosts = list(DEEPL_HOSTS if key.endswith(":fx") else DEEPL_HOSTS[::-1])
+        self._hosts = list(_deepl_hosts(key))
         self._quota_full = False
+        self._google_error: TranslateError | None = None  # Google takıldıysa bir daha denenmez
         self._lock = threading.Lock()
         self._closed = False
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -176,11 +215,7 @@ class Translator:
         """(kullanılan servis, çeviriler)"""
         if self.engine != "local" and not self._offline:
             try:
-                if self.engine == "deepl" and not self._quota_full:
-                    out = self._deepl(chunk)
-                    if out is not None:
-                        return "deepl", out
-                return "google", _google(chunk, self.source)
+                return self._online(chunk)
             except TranslateError as e:
                 if not (_unreachable(e) and self.source in ("en", "auto") and self._model_ready()):
                     raise
@@ -189,6 +224,53 @@ class Translator:
                         self._offline = True
                         self.notes.append(_FELL_BACK)
         return self._local_tag(), self._local(chunk, cancel)
+
+    def _online(self, chunk: list[str]) -> tuple[str, list[str]]:
+        if self.engine == "deepl":
+            out = self._deepl(chunk)
+            if out is not None:
+                return "deepl", out
+            self._note(_QUOTA)
+            return "google", _google(chunk, self.source)
+        if self._google_error is None:
+            try:
+                return "google", _google(chunk, self.source)
+            except TranslateError as e:
+                self._google_error = e
+        return "deepl", self._backup_deepl(chunk, self._google_error)
+
+    def _backup_deepl(self, chunk: list[str], error: TranslateError) -> list[str]:
+        """Google takılınca DeepL çevirir. O da olmazsa Google'ın hatası, ne yapılacağı eklenerek yükselir."""
+        if not self.key:
+            advice = "Ayarlara DeepL anahtarını eklersen böyle durumlarda kalan metinleri DeepL çevirir."
+        elif not _usable(self.key):
+            advice = _BAD_KEY
+        else:
+            out: list[str] = []
+            try:
+                for i in range(0, len(chunk), _DEEPL_BATCH):
+                    part = chunk[i : i + _DEEPL_BATCH]
+                    done = self._deepl(part)
+                    if done is None:
+                        advice = "DeepL'in karakter hakkı da dolmuş."
+                        break
+                    if len(done) == len(part):
+                        self._remember("deepl", part, done)
+                    out += done
+                else:
+                    self._note(_TO_DEEPL)
+                    return out
+            except TranslateError as e:
+                advice = _BAD_KEY if str(e) == _BAD_KEY else ""
+        if isinstance(error, _Unreachable):  # internet yok; anahtar öğüdü işe yaramaz
+            raise error
+        kind = _Unreachable if _unreachable(error) else TranslateError
+        raise kind(f"{error} {advice}".strip()) from error
+
+    def _note(self, text: str) -> None:
+        with self._lock:
+            if text not in self.notes:
+                self.notes.append(text)
 
     def _model_ready(self) -> bool:
         if self.model is None:
@@ -216,7 +298,9 @@ class Translator:
         return out
 
     def _deepl(self, texts: list[str]) -> list[str] | None:
-        """Aylık karakter hakkı dolduysa None: kalanı Google çevirir."""
+        """Karakter hakkı dolduysa None."""
+        if self._quota_full:
+            return None
         body: dict = {
             "text": [_to_xml(t) for t in texts],
             "target_lang": "TR",
@@ -241,10 +325,7 @@ class Translator:
                             self._hosts.remove(host)
                     continue
                 if e.code == 456:
-                    with self._lock:
-                        if not self._quota_full:
-                            self._quota_full = True
-                            self.notes.append("DeepL'in bu ayki karakter hakkı doldu, kalan metinleri Google Çeviri çevirdi.")
+                    self._quota_full = True
                     return None
                 if e.code == 413 and len(texts) > 1:
                     mid = len(texts) // 2
@@ -261,12 +342,15 @@ class Translator:
 
     def _batch(self, texts: list[str], progress: Callable[[float], None], cancel: threading.Event) -> list[str]:
         done: dict[str, str] = {}
-        engine = self._local_tag() if self.engine == "local" else self.engine
+        # Google takılınca DeepL'in çevirdikleri de aranır: aynı metin için hak iki kez harcanmasın.
+        engines = [self._local_tag()] if self.engine == "local" else ["google", "deepl"] if self.engine == "google" else ["deepl"]
         for t in texts:  # bu sırada çalışan istek yok, kilit gerekmez
-            row = self._db.execute("SELECT v FROM ceviri WHERE k=?", (self._cache_key(t, engine),)).fetchone()
-            if row:
-                done[t] = row[0]
-        limits = {"deepl": (6000, 50, 4), "local": (4000, _LOCAL_BATCH, 1)}
+            for engine in engines:
+                row = self._db.execute("SELECT v FROM ceviri WHERE k=?", (self._cache_key(t, engine),)).fetchone()
+                if row:
+                    done[t] = row[0]
+                    break
+        limits = {"deepl": (6000, _DEEPL_BATCH, 4), "local": (4000, _LOCAL_BATCH, 1)}
         max_chars, max_items, workers = limits.get(self.engine, (4000, 100, 4))
         chunks: list[list[str]] = []
         size = 0

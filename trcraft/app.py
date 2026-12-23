@@ -17,17 +17,17 @@ from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
-from . import __version__, engine, formats, local, risk, scan, shortcut, update
+from . import __version__, engine, formats, letters, local, risk, scan, shortcut, update
 from .backup import Backup, BackupError
 from .corrections import Corrections
-from .translate import Cancelled, TranslateError, Translator
+from .translate import Cancelled, TranslateError, Translator, deepl_usage
 
 KEY_URL = "https://www.deepl.com/your-account/keys"
 MODEL_URL = "https://huggingface.co/quickmt/quickmt-en-tr"
 ICON = Path(__file__).with_name("simge.ico")
 MAX_ROWS = 2000  # düzeltme listesinde bir kerede görünen satır
 SERVICES = {"deepl": "DeepL", "google": "Google", "local": "Yerel (internetsiz)"}
-_SAVED = ("service", "deepl_key", "simple_letters", "folders", "shortcut_asked")
+_SAVED = ("service", "deepl_key", "letters", "folders", "shortcut_asked")
 BG, CARD, HOVER = "#14161c", "#1d2029", "#292d3a"
 TEXT, DIM = "#f2f3f7", "#9aa1b2"
 RED, RED_HOVER, GREEN, YELLOW = "#e5384f", "#c52c41", "#3ecf8e", "#f0b849"
@@ -48,7 +48,7 @@ class Settings:
     path: Path
     service: str = ""  # SERVICES'ten biri; boşsa anahtar varsa DeepL, yoksa Google
     deepl_key: str = ""
-    simple_letters: list[str] = field(default_factory=list)  # Türkçe harfleri göstermeyen oyunlar
+    letters: dict[str, bool] = field(default_factory=dict)  # yamalanan oyunda ğ, ı, ş sadeleşti mi
     folders: list[str] = field(default_factory=list)  # elle eklenen oyunlar
     shortcut_asked: bool = False
 
@@ -184,7 +184,9 @@ class App(ctk.CTk):
         self.toggle = ctk.CTkButton(links, text="", command=self._toggle_details, **quiet)
         self.toggle.grid(row=0, column=0, padx=(0, 8))
         self.fix = ctk.CTkButton(links, text="Çevirileri düzelt", command=self._open_corrections, **quiet)
-        self.fix.grid(row=0, column=1)
+        self.fix.grid(row=0, column=1, padx=(0, 8))
+        self.letters = ctk.CTkButton(links, text="", command=self._flip_letters, **quiet)
+        self.letters.grid(row=0, column=2)
         self.details = ctk.CTkScrollableFrame(m, fg_color=CARD, corner_radius=12)
         self.details.grid(row=5, column=0, sticky="nsew")
         self.details.grid_columnconfigure(0, weight=1)
@@ -218,6 +220,12 @@ class App(ctk.CTk):
             self.toggle.grid_remove()
             self._set_details(False)
         self.fix.grid() if fix else self.fix.grid_remove()
+        simple = self.settings.letters.get(str(self.game.path)) if fix and self.game else None
+        if simple is None or all(formats.adds_letters(rel) for rel in self._chosen()):
+            self.letters.grid_remove()
+        else:
+            self.letters.configure(text="ğ, ı, ş harflerini geri getir" if simple else "Harfler kutu mu çıkıyor? Düzelt")
+            self.letters.grid()
 
     def _set_details(self, open_: bool) -> None:
         if open_ and not self.details.winfo_children():
@@ -361,27 +369,19 @@ class App(ctk.CTk):
         self.backup, self.found = backup, found
         # Elle seçilip yamalanan dosya, uygulama yeniden açılınca da seçili gelsin.
         done = backup.files
-        self.checks = {
-            f.rel: ctk.BooleanVar(value=f.sure or f.rel in done or formats.sidecar(f.rel) in done) for f in found.files
-        }
+        chosen = {f.rel for f in found.files if f.sure or f.rel in done or formats.sidecar(f.rel) in done}
+        self.guessed = not chosen
+        if self.guessed:  # emin olunan dosya yok: en çok metin taşıyanlar
+            most = max((f.count for f in found.files), default=0)
+            chosen = {f.rel for f in found.files if f.count * 5 >= most}
+        self.checks = {f.rel: ctk.BooleanVar(value=f.rel in chosen) for f in found.files}
         for w in self.details.winfo_children():
             w.destroy()
         self._ready()
 
     def _fill_details(self) -> None:
         """Dosya listesi ilk açıldığında çizilir; çoğu kişi hiç açmıyor ve 200 kutu 1 saniye sürüyor."""
-        assert self.found and self.game
-        letters = ctk.BooleanVar(value=str(self.game.path) in self.settings.simple_letters)
-
-        def save_letters() -> None:
-            path = str(self.game.path)
-            self.settings.simple_letters = [p for p in self.settings.simple_letters if p != path] + ([path] if letters.get() else [])
-            self.settings.save()
-
-        ctk.CTkSwitch(
-            self.details, text="Oyunda ğ, ı, ş yerine kutu ya da boşluk çıkıyorsa aç", variable=letters, command=save_letters,
-            font=(FONT, 13), progress_color=RED,
-        ).grid(sticky="w", padx=10, pady=(8, 12))  # fmt: skip
+        assert self.found
         shown = self.found.files[:200]
         for f in shown:
             label = f.rel if len(f.rel) <= 62 else "…" + f.rel[-61:]
@@ -411,9 +411,7 @@ class App(ctk.CTk):
         elif not files:
             self._show("Bu oyunda açabildiğim bir metin dosyası yok." + notes, YELLOW)
         elif not chosen:
-            text = "Metin olabilecek dosyalar buldum ama emin değilim. Aşağıdan doğru olanları işaretle."
-            self._show(text, YELLOW, details=True)
-            self._set_details(True)
+            self._show("Hiçbir dosya seçili değil. Ayrıntılar'dan en az birini işaretle.", YELLOW, details=True)
         else:
             warn = ""
             if self.found.risk.anticheat:
@@ -421,6 +419,8 @@ class App(ctk.CTk):
             elif self.found.risk.online:
                 warn = "\nBu oyunun çevrim içi modu olabilir. Türkçe yamayı tek kişilik oyunda kullanmak en güvenlisi."
             text = f"{len(chosen)} dosyada {count} metin buldum. Hazırım!"
+            if self.guessed:
+                text += "\nEn olası dosyaları ben seçtim. Oyunda sorun çıkarsa Orijinale Döndür yeter."
             self._show(text + warn + notes, YELLOW if warn else DIM, ("Türkçe Yap", self.translate), details=True)
 
     # --- çeviri ve geri alma ---
@@ -438,13 +438,19 @@ class App(ctk.CTk):
             "Önce oyunu kapatman en iyisi. Yine de devam edeyim mi?"
         )
 
-    def translate(self) -> None:
+    def _flip_letters(self) -> None:
+        """Türkçe harfler oyunda görünmüyorsa sadeleştirir ya da geri getirir; çeviriler kayıtlıdır."""
+        assert self.game
+        self.translate(not self.settings.letters.get(str(self.game.path), False))
+
+    def translate(self, simple: bool | None = None) -> None:
+        """simple verilmezse Türkçe harflerin görünüp görünmeyeceğine uygulama bakar."""
         assert self.found and self.backup and self.game
         rels, backup, game = self._chosen(), self.backup, self.game
         if self.busy or not rels:
             return
         if self.settings.engine == "local" and not local.ready(self.model):
-            self._get_model(self.translate)
+            self._get_model(lambda: self.translate(simple))
             return
         if self.found.risk.anticheat and not self._ask(
             f"Bu oyunda hile koruması var: {self.found.risk.anticheat}.\n\nDosyaları değişmiş bir oyunla çevrim içi oynarsan "
@@ -464,7 +470,8 @@ class App(ctk.CTk):
             return
         self.busy = True
         cancel = self.cancel = threading.Event()
-        simple = str(game.path) in self.settings.simple_letters
+        if simple is None:
+            simple = self.settings.letters.get(str(game.path))
         service, key = self.settings.engine, self.settings.deepl_key
 
         def stop() -> None:
@@ -491,12 +498,13 @@ class App(ctk.CTk):
 
         def patch(translator: Translator) -> Callable[[], None]:
             try:
-                result = engine.patch(backup, rels, translator, simple_letters=simple, progress=progress, cancel=cancel)
+                plain = letters.missing(game.path) if simple is None else simple
+                result = engine.patch(backup, rels, translator, simple_letters=plain, progress=progress, cancel=cancel)
             except Cancelled:
                 return lambda: self._finished("Durdurdum. Bu turda oyunda hiçbir şey değişmedi.", DIM)
             finally:
                 translator.close()
-            return lambda: self._translated(result, translator.notes)
+            return lambda: self._translated(result, translator.notes, plain)
 
         self._run(work, lambda msg: self._finished(msg, YELLOW))
 
@@ -505,12 +513,17 @@ class App(ctk.CTk):
         self._ready()
         self.status.configure(text=text, text_color=color)
 
-    def _translated(self, r: engine.PatchResult, notes: list[str]) -> None:
+    def _translated(self, r: engine.PatchResult, notes: list[str], simple: bool) -> None:
         if not r.files:
             why = next(iter(r.skipped.values()), "çevrilecek yeni metin yok")
             self._finished(f"Oyunda bir şey değiştirmedim: {why}.", YELLOW)
             return
+        assert self.game
+        self.settings.letters[str(self.game.path)] = simple
+        self.settings.save()
         lines = ["Oyunun artık Türkçe! Oyun dilini İngilizce bırak, yazılar Türkçe görünecek."]
+        if simple and not all(formats.adds_letters(rel) for rel in r.files):
+            lines.append("Oyunun yazı tipi ğ, ı, ş göstermediği için yerlerine g, i, s yazdım.")
         if r.kept:
             lines.append(f"{r.kept} metni bozmamak için İngilizce bıraktım.")
         if r.skipped:
@@ -686,7 +699,9 @@ class App(ctk.CTk):
         extra = ctk.CTkFrame(w, fg_color="transparent")
         extra.pack(fill="x", padx=28)
         link = {"fg_color": "transparent", "hover_color": HOVER, "text_color": RED, "font": (FONT, 13), "width": 10}
-        key = ctk.CTkEntry(extra, height=40, show="•", border_width=0, fg_color=CARD, font=(FONT, 13), placeholder_text="DeepL anahtarı")
+        key = ctk.CTkEntry(
+            extra, height=40, show="•", border_width=0, fg_color=CARD, text_color=TEXT, font=(FONT, 13), placeholder_text="DeepL anahtarı"
+        )
         if self.settings.deepl_key:
             key.insert(0, self.settings.deepl_key)
         key_link = ctk.CTkButton(extra, text="DeepL anahtarımı aç", command=lambda: webbrowser.open(KEY_URL), **link)
@@ -708,6 +723,23 @@ class App(ctk.CTk):
 
         delete = ctk.CTkButton(extra, text=f"İndirileni sil ({size} yer açar)", command=drop, **link)
 
+        usage = ctk.CTkLabel(extra, text="", font=(FONT, 13), text_color=DIM)
+
+        def ask_usage(saved: str) -> None:
+            found = deepl_usage(saved)
+            if found:
+                used, total = found
+                text = f"Kalan DeepL hakkın: {max(total - used, 0):,} / {total:,} karakter".replace(",", ".")
+                self._events.put(lambda: usage.configure(text=text) if w.winfo_exists() else None)
+
+        if self.settings.deepl_key:
+            threading.Thread(target=ask_usage, args=(self.settings.deepl_key,), daemon=True).start()
+
+        def show_key() -> None:
+            key.pack(fill="x", pady=(6, 6))
+            usage.pack(anchor="w", padx=6)
+            key_link.pack(anchor="w")
+
         def picked() -> str:
             return next(k for k, v in SERVICES.items() if v == choice.get())
 
@@ -717,10 +749,13 @@ class App(ctk.CTk):
             service = picked()
             if service == "deepl":
                 about.configure(text="En doğal Türkçe. Ücretsiz bir DeepL anahtarı ister; anahtar yalnızca bu bilgisayarda saklanır.")
-                key.pack(fill="x", pady=(6, 6))
-                key_link.pack(anchor="w")
+                show_key()
             elif service == "google":
-                about.configure(text="Anahtar istemez, hemen çalışır. Oyun metinleri çeviri için Google'a gönderilir.")
+                about.configure(
+                    text="Anahtar istemez, hemen çalışır. Oyun metinleri çeviri için Google'a gönderilir.\n"
+                    "İstersen DeepL anahtarını da yaz: Google takılırsa kalan metinleri DeepL çevirir."
+                )
+                show_key()
             else:
                 here = local.ready(self.model)
                 text = "Çeviriyi bilgisayarın yapar: hesap, anahtar ve internet gerekmez. Türkçesi DeepL kadar doğal değildir. "

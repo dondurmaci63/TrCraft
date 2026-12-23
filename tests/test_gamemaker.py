@@ -6,7 +6,6 @@ import struct
 import pytest
 from PIL import Image, ImageDraw
 
-from trcraft import formats
 from trcraft.formats import gamemaker as gm
 from trcraft.formats import gmfont, module_for
 from trcraft.model import FormatError
@@ -147,15 +146,6 @@ def test_names_built_from_pieces_stay_and_upper_case_is_turkish():
     assert "MAKİNE DAİRESİ" in texts and "Natalie" in texts
 
 
-def test_simple_letters_do_not_dot_the_dotless_i(tmp_path):
-    (tmp_path / "data.win").write_bytes(data := build(names=True))
-    key = ids(data)
-    for simple, want in ((False, "MOTOR ODASI İŞİ"), (True, "MOTOR ODASI ISI")):
-        new = formats.build("data.win", tmp_path, tmp_path / "data.win", {key["Engine room"]: "Motor odası işi"}, simple)
-        f = gm._parse(new)
-        assert f.raw(f.pointers[int(key["Engine room"])] + 4).decode() == want
-
-
 def test_round_trip_adds_letters_and_keeps_the_rest():
     data = build()
     key = ids(data)
@@ -239,6 +229,7 @@ def test_wrap_keeps_line_count():
 
 
 def test_build_accepts_turkish_and_refuses_damage(tmp_path):
+    from trcraft import formats
 
     path = tmp_path / "data.win"
     path.write_bytes(build())

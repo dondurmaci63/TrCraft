@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from trcraft import engine, protect, scan, translate
+from trcraft import engine, formats, protect, scan, translate
 from trcraft.backup import Backup
 from trcraft.formats import plain
 
@@ -410,3 +410,91 @@ def test_percent_may_move_before_the_number():
     assert not protect.is_safe("90% of %1", "%90 dolu")
     assert not protect.is_safe("%1 is 5% off", "5% indirim")
     assert not protect.is_safe("5% off", "%50 indirim")
+
+
+# --- Google takılınca DeepL ---
+
+
+def _blocked_google(monkeypatch, deepl, error=None):
+    """Google ilk parçadan sonra takılır. deepl: metin listesi alır ya da hata kodu yükseltir."""
+    sent = {"google": [], "deepl": []}
+
+    def google(texts, source):
+        sent["google"].append(texts)
+        raise error or translate._HTTPFailure(429)
+
+    def post(url, data, headers, waits=()):
+        texts = json.loads(data)["text"]
+        sent["deepl"].append(texts)
+        return json.dumps({"translations": [{"text": t} for t in deepl(texts)]}).encode()
+
+    monkeypatch.setattr(translate, "_google", google)
+    monkeypatch.setattr(translate, "_post", post)
+    return sent
+
+
+def _raise(code):
+    def fail(_texts):
+        raise translate._HTTPFailure(code)
+
+    return fail
+
+
+def test_blocked_google_hands_the_rest_to_deepl(tmp_path, monkeypatch):
+    many = [f"Text number {'a' * i}" for i in range(1, 91)]
+    t = translate.Translator(tmp_path / "c.db", "google", key="k:fx", game="Oyun")
+    t._remember("google", many[:10], ["G" + m for m in many[:10]])
+    sent = _blocked_google(monkeypatch, lambda texts: ["D" + x for x in texts])
+    want = ["G" + m for m in many[:10]] + ["D" + m for m in many[10:]]
+    assert t.translate(many) == want
+    assert t.notes == ["Google Çeviri takıldı, kalan metinleri DeepL çevirdi."]
+    assert sorted(x for part in sent["deepl"] for x in part) == sorted(many[10:])  # hak yalnız kalanlara harcandı
+    assert max(map(len, sent["deepl"])) <= 50
+    count = len(sent["deepl"])
+    again = translate.Translator(tmp_path / "c.db", "google", key="k:fx", game="Oyun")
+    assert again.translate(many) == want and len(sent["deepl"]) == count  # yeniden harcanmadı
+
+
+@pytest.mark.parametrize(
+    "key, deepl, message",
+    [
+        ("", None, "Ayarlara DeepL anahtarını eklersen"),
+        ("şifre", None, "anahtarın kabul edilmedi"),
+        ("k:fx", _raise(403), "anahtarın kabul edilmedi"),
+        ("k:fx", _raise(456), "hakkı da dolmuş"),
+    ],
+)
+def test_blocked_google_without_working_deepl_says_what_to_do(tmp_path, monkeypatch, key, deepl, message):
+    _blocked_google(monkeypatch, deepl)
+    t = translate.Translator(tmp_path / "c.db", "google", key=key, game="Oyun")
+    with pytest.raises(translate.TranslateError, match=message):
+        t.translate(["One day"])
+    assert not t.notes
+
+
+def test_deepl_usage(monkeypatch):
+    def post(url, data, headers, waits=()):
+        assert data is None and headers["Authorization"] == "DeepL-Auth-Key pro"
+        if "api-free" not in url:
+            raise translate._HTTPFailure(403)
+        assert url == "https://api-free.deepl.com/v2/usage"
+        return b'{"character_count": 37936, "character_limit": 1000000}'
+
+    monkeypatch.setattr(translate, "_post", post)
+    assert translate.deepl_usage("pro") == (37936, 1000000)
+    assert translate.deepl_usage("") is None
+    monkeypatch.setattr(translate, "_post", lambda *a: (_ for _ in ()).throw(translate._Unreachable("yok")))
+    assert translate.deepl_usage("pro") is None
+
+
+def test_ship_signs_of_the_first_game(tmp_path, monkeypatch):
+    monkeypatch.setattr(translate, "_google", lambda texts, s: ["G" + t for t in texts])
+    t = translate.Translator(tmp_path / "c.db", game="10 Second Ninja X")
+    assert t.translate(["engine room", "Legacy Levels", "One day"]) == ["makine dairesi", "Eski Seviyeler", "GOne day"]
+
+
+def test_simple_letters_only_where_fonts_are_not_extended(game, tmp_path):
+    b = Backup(tmp_path / "yedek", game)
+    engine.patch(b, ["lang/en.json"], FakeTranslator("ŞğI"), simple_letters=True)
+    assert json.loads((game / "lang/en.json").read_text("utf-8"))["a"] == "SgINew Game"
+    assert formats.adds_letters("a/data.win") and not formats.adds_letters("lang/en.json")

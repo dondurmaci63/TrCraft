@@ -316,25 +316,72 @@ def test_update_note_hides_shortcut_question(bench, tmp_path, note):
     assert "ncelle" in bench.status and not bench.app.primary.winfo_ismapped() and not bench.app.second.winfo_ismapped()
 
 
-def test_hand_picked_file_stays_picked_after_reopen(bench):
+def _unsure(bench, *counts):
     real = scan.find_text_files
 
-    def unsure(*a, **k):
+    def find(*a, **k):
         found = real(*a, **k)
-        found.files = [replace(f, sure=False) for f in found.files]
+        one = found.files[0]
+        found.files = [replace(one, sure=False), *(replace(one, rel=f"{n}.json", count=n, sure=False) for n in counts)]
         return found
 
-    bench.patch.setattr(scan, "find_text_files", unsure)
+    bench.patch.setattr(scan, "find_text_files", find)
+
+
+def test_unsure_files_are_chosen_by_the_app(bench):
+    _unsure(bench, 500, 200, 60)
     bench.open()
     bench.select()
-    assert not bench.app._chosen()
+    assert bench.app._chosen() == ["500.json", "200.json"]  # öbürleri çok az metin taşıyor
+    assert "ben seçtim" in bench.status and bench.app.primary.cget("text") == "Türkçe Yap"
+    assert not bench.app.details.winfo_ismapped()
     for box in bench.app.checks.values():
-        box.set(True)
+        box.set(False)
+    bench.app._ready()
+    assert "en az birini" in bench.status
+
+
+def test_patched_file_stays_chosen_after_reopen(bench):
+    _unsure(bench)
+    bench.open()
+    bench.select()
     bench.translate()
     bench.app.destroy()
+    _unsure(bench, 500)
     bench.open()
     bench.select()
     assert bench.app._chosen() == ["en.json"]
+
+
+def test_letters_are_automatic_and_flip_with_one_click(bench):
+    bench.patch.setattr(translate, "_google", lambda texts, _s: (bench.sent.extend(texts), ["ığş " + t for t in texts])[1])
+    bench.patch.setattr(ui.letters, "missing", lambda _d: False)
+    bench.open()
+    bench.select()
+    assert not bench.app.letters.grid_info()
+    bench.translate()
+    assert all(t.startswith("ığş") for t in bench.text().values())
+    assert bench.app.letters.cget("text").startswith("Harfler kutu mu") and bench.app.letters.grid_info()
+    count = len(bench.sent)
+    bench.app.letters.invoke()
+    bench.until(lambda: not bench.app.busy)
+    assert all(t.startswith("igs") for t in bench.text().values()) and len(bench.sent) == count  # yeniden çevrilmedi
+    assert "yerlerine g, i, s" in bench.status and "geri getir" in bench.app.letters.cget("text")
+    bench.app.destroy()
+    bench.open()
+    bench.select()
+    bench.app.letters.invoke()
+    bench.until(lambda: not bench.app.busy)
+    assert all(t.startswith("ığş") for t in bench.text().values())
+
+
+def test_missing_letters_are_simplified_without_asking(bench):
+    bench.patch.setattr(translate, "_google", lambda texts, _s: ["ığş " + t for t in texts])
+    bench.patch.setattr(ui.letters, "missing", lambda _d: True)
+    bench.open()
+    bench.select()
+    bench.translate()
+    assert all(t.startswith("igs") for t in bench.text().values()) and not bench.asked
 
 
 def test_search_hides_rows(bench):

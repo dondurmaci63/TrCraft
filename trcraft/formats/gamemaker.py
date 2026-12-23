@@ -441,23 +441,6 @@ def intact(data: bytes, patched: bytes, tr: dict[str, str]) -> bool:
     return True
 
 
-def upper_labels(data: bytes, tr: dict[str, str]) -> dict[str, str]:
-    try:
-        return _upper_labels(_parse(data), tr)
-    except (struct.error, IndexError) as e:
-        raise FormatError("GameMaker dosyası bozuk") from e
-
-
-def _upper_labels(f: _File, tr: dict[str, str]) -> dict[str, str]:
-    """Oyun "lobi"yi "LOBI" yapar; onun büyüttüğü tabelalara Türkçe büyük harfi önceden yazar."""
-    out = dict(tr)
-    for i in _flows(f)[1]:
-        source, text = f.raw(f.pointers[i] + 4).decode("utf-8", "replace"), tr.get(str(i))
-        if text and text != _flat(source, f.hashes) and _LABEL.fullmatch(source):  # değişmeyen yazı özel addır: "Natalie"
-            out[str(i)] = text.replace("i", "İ").upper()
-    return out
-
-
 def _apply(f: _File, tr: dict[str, str]) -> bytes:
     data = f.data
     order = list(f.chunks)
@@ -467,7 +450,12 @@ def _apply(f: _File, tr: dict[str, str]) -> bytes:
     if not set(after) <= {"TXTR", "AUDO"}:
         raise FormatError("Bu GameMaker sürümünün dosya düzeni desteklenmiyor")
 
-    texts = {int(k): _wrap(f.raw(f.pointers[int(k)] + 4).decode("utf-8"), v, f.hashes) for k, v in _upper_labels(f, tr).items()}
+    texts = {int(k): _wrap(f.raw(f.pointers[int(k)] + 4).decode("utf-8"), v, f.hashes) for k, v in tr.items()}
+    for i in _flows(f)[1] & texts.keys():
+        source = f.raw(f.pointers[i] + 4).decode("utf-8")
+        if texts[i] != source and _LABEL.fullmatch(source):  # değişmeyen yazı özel addır: "Natalie"
+            # oyun "lobi"yi "LOBI" yapar; Türkçe büyük harfi önceden yaz
+            texts[i] = texts[i].replace("i", "İ").upper()
     fonts = gmfont.extend(data, f.chunks, set("".join(texts.values())))
     out = bytearray(data[:end])
     for i, text in texts.items():
