@@ -25,6 +25,7 @@ jobs:
           pyinstaller --noconfirm --onedir --windowed --name TrCraft --paths .
           --collect-all UnityPy --collect-all TypeTreeGeneratorAPI --collect-all customtkinter
           --collect-all ctranslate2 --collect-all sentencepiece
+          --add-binary "$env:pythonLocation/Lib/site-packages/sentencepiece.libs/*.dll;sentencepiece.libs"
           --collect-submodules trcraft
           --icon trcraft/simge.ico --add-data "trcraft/simge.ico;trcraft" --version-file surum.txt
           --exclude-module fmod_toolkit --exclude-module pyfmodex
@@ -32,6 +33,7 @@ jobs:
       - name: Parçaları denetle
         shell: pwsh
         run: |
+          Get-ChildItem dist/TrCraft -Recurse -Include *sentencepiece*, msvcp140*, vcomp140*, vcruntime140* | ForEach-Object { Resolve-Path $_ -Relative }
           $p = Start-Process dist/TrCraft/TrCraft.exe --check -PassThru
           $done = $p.WaitForExit(120000)
           if (-not $done) { $p.Kill($true); $p.WaitForExit() }
