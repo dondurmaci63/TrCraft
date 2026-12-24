@@ -1,11 +1,9 @@
-"""Bilgisayardaki oyunları ve bir oyunun metin dosyalarını bulur."""
+"""Bir oyunun metin dosyalarını bulur."""
 
 from __future__ import annotations
 
-import json
 import os
 import re
-import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -15,13 +13,6 @@ from .backup import BackupError
 from .formats import plain
 from .model import FormatError
 from .risk import Risk
-
-
-@dataclass(frozen=True)
-class Game:
-    name: str
-    path: Path
-    store: str
 
 
 @dataclass(frozen=True)
@@ -36,86 +27,6 @@ class ScanResult:
     files: list[TextFile]
     notes: list[str]
     risk: Risk = field(default_factory=Risk)
-
-
-# --- oyunlar ---------------------------------------------------------------
-
-
-def _registry(root: str, key: str, value: str) -> str | None:
-    if sys.platform != "win32":
-        return None
-    import winreg
-
-    try:
-        with winreg.OpenKey(getattr(winreg, root), key) as k:
-            return str(winreg.QueryValueEx(k, value)[0])
-    except OSError:
-        return None
-
-
-def steam_games(steam: Path) -> list[Game]:
-    try:
-        vdf = (steam / "steamapps" / "libraryfolders.vdf").read_text("utf-8", "replace")
-    except OSError:
-        return []
-    libraries = [Path(p.replace("\\\\", "\\")) for p in re.findall(r'"path"\s+"([^"]+)"', vdf)] or [steam]
-    games = []
-    for lib in libraries:
-        for acf in (lib / "steamapps").glob("appmanifest_*.acf"):
-            try:
-                body = acf.read_text("utf-8", "replace")
-            except OSError:
-                continue
-            name = re.search(r'"name"\s+"([^"]+)"', body)
-            folder = re.search(r'"installdir"\s+"([^"]+)"', body)
-            if name and folder and name.group(1) != "Steamworks Common Redistributables":
-                path = lib / "steamapps" / "common" / folder.group(1)
-                if path.is_dir():
-                    games.append(Game(name.group(1), path, "Steam"))
-    return games
-
-
-def epic_games(manifests: Path) -> list[Game]:
-    games = []
-    for item in manifests.glob("*.item") if manifests.is_dir() else []:
-        try:
-            d = json.loads(item.read_text("utf-8"))
-            path = Path(d["InstallLocation"])
-            if path.is_dir() and d.get("bIsApplication", True):
-                games.append(Game(d["DisplayName"], path, "Epic"))
-        except (OSError, ValueError, KeyError):
-            continue
-    return games
-
-
-def _gog_games() -> list[Game]:
-    if sys.platform != "win32":
-        return []
-    import winreg
-
-    base, games = r"SOFTWARE\WOW6432Node\GOG.com\Games", []
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base) as k:
-            ids = [winreg.EnumKey(k, i) for i in range(winreg.QueryInfoKey(k)[0])]
-    except OSError:
-        return []
-    for i in ids:
-        name = _registry("HKEY_LOCAL_MACHINE", rf"{base}\{i}", "gameName")
-        path = _registry("HKEY_LOCAL_MACHINE", rf"{base}\{i}", "path")
-        if name and path and Path(path).is_dir():
-            games.append(Game(name, Path(path), "GOG"))
-    return games
-
-
-def installed_games() -> list[Game]:
-    steam = _registry("HKEY_CURRENT_USER", r"Software\Valve\Steam", "SteamPath")
-    games = steam_games(Path(steam)) if steam else []
-    program_data = os.environ.get("ProgramData")
-    if program_data:
-        games += epic_games(Path(program_data) / "Epic" / "EpicGamesLauncher" / "Data" / "Manifests")
-    games += _gog_games()
-    unique = {str(g.path).lower(): g for g in games}
-    return sorted(unique.values(), key=lambda g: g.name.lower())
 
 
 # --- metin dosyaları -------------------------------------------------------

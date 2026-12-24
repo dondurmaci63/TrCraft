@@ -12,7 +12,7 @@ from tkinter import ttk
 import pytest
 
 from trcraft import app as ui
-from trcraft import local, risk, scan, shortcut, translate, update
+from trcraft import local, risk, scan, shortcut, stores, translate, update
 
 SOURCE = {"play": "Play the game", "bye": "See you later {0}", "win": "You won"}
 
@@ -62,7 +62,7 @@ class Bench:
         self.app: ui.App | None = None
 
     def open(self, note: str = "") -> ui.App:
-        games = [scan.Game("Deneme", self.dir, "Steam"), scan.Game("Işık", self.dir / "yok", "Steam")]
+        games = [stores.Game("Deneme", self.dir, "Steam"), stores.Game("Işık", self.dir / "yok", "Steam")]
         self.app = steady(lambda: ui.App(self.data, games, note))
         self.app.report_callback_exception = self._fail
         self.errors: list[BaseException] = []
@@ -462,3 +462,18 @@ def test_time_left():
     from trcraft.app import _left
 
     assert [_left(s) for s in (5, 600, 3600, 5400)] == ["yaklaşık 1 dk kaldı", "yaklaşık 10 dk kaldı", "yaklaşık 1 sa kaldı", "yaklaşık 1 sa 30 dk kaldı"]
+
+
+def test_locked_store_game_is_explained(bench):
+    bench.open()
+    path = bench.dir.parent / "WindowsApps" / "Oyun"
+    path.mkdir(parents=True)
+    bench.app.select(stores.Game("Kilitli", path, "Xbox"))
+    bench.app.update()
+    assert "WindowsApps" in bench.status and "dokunmadım" in bench.status
+    assert not bench.app.primary.winfo_ismapped()
+
+
+def test_welcome_counts_games_by_store(bench):
+    bench.open()
+    assert bench.app._summary() == "2 oyun buldum: Steam 2"

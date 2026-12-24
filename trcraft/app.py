@@ -10,6 +10,7 @@ import threading
 import time
 import traceback
 import webbrowser
+from collections import Counter
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -18,7 +19,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
-from . import __version__, engine, formats, letters, local, risk, scan, shortcut, update
+from . import __version__, engine, formats, letters, local, risk, scan, shortcut, stores, update
 from .backup import Backup, BackupError
 from .corrections import Corrections
 from .translate import Cancelled, TranslateError, Translator, deepl_usage
@@ -102,12 +103,12 @@ def _left(seconds: float) -> str:
 
 
 class App(ctk.CTk):
-    def __init__(self, data: Path | None = None, games: list[scan.Game] | None = None, note: str = ""):
+    def __init__(self, data: Path | None = None, games: list[stores.Game] | None = None, note: str = ""):
         super().__init__(fg_color=BG)
         self.data = data or data_dir()
         self.model = self.data / "yerel"
         self.settings = Settings.load(self.data / "ayarlar.json")
-        self.game: scan.Game | None = None
+        self.game: stores.Game | None = None
         self.backup: Backup | None = None
         self.found: scan.ScanResult | None = None
         self.busy = False  # oyuna yazan bir iş sürüyor
@@ -133,10 +134,8 @@ class App(ctk.CTk):
         self.main.grid_rowconfigure(5, weight=1)
         self._build_main()
 
-        own = [scan.Game(Path(p).name, Path(p), "Elle eklendi") for p in self.settings.folders if Path(p).is_dir()]
-        installed = scan.installed_games() if games is None else games
-        known = {str(g.path).lower() for g in installed}
-        self.games = [*installed, *(g for g in own if str(g.path).lower() not in known)]
+        installed = stores.installed_games() if games is None else games
+        self.games = stores.with_manual(installed, [Path(p) for p in self.settings.folders if os.path.isdir(p)])
         self._list_games()
         self._welcome()
         self._after_update(note)
@@ -248,12 +247,18 @@ class App(ctk.CTk):
     def _welcome(self) -> None:
         self.name.configure(text="Hangi oyunu Türkçe yapalım?")
         if self.games:
-            self._show("Soldan oyununu seç, metin dosyalarını ben bulurum.")
+            hint = f"{self._summary()}\nSoldan oyununu seç, metin dosyalarını ben bulurum."
+            self._show(hint)
             if update.installed_exe() and not self.settings.shortcut_asked and not shortcut.exists():
-                text = "Soldan oyununu seç, metin dosyalarını ben bulurum.\nTrCraft'a kolay ulaşman için masaüstüne\nkısayol koyayım mı?"
+                text = f"{hint}\nTrCraft'a kolay ulaşman için masaüstüne\nkısayol koyayım mı?"
                 self._show(text, primary=("Kısayol koy", self._add_shortcut), second=("Gerek yok", self._no_shortcut))
         else:
             self._show("Yüklü oyun bulamadım. Oyunun kurulu olduğu klasörü göster.", primary=("Oyun klasörü seç", self._add_folder))
+
+    def _summary(self) -> str:
+        """Hangi mağazadan kaç oyun bulundu: "12 oyun buldum: Steam 9, Epic 3"."""
+        counts = Counter(g.store for g in self.games)
+        return f"{len(self.games)} oyun buldum: " + ", ".join(f"{store} {n}" for store, n in counts.most_common())
 
     def _no_shortcut(self) -> None:
         self.settings.shortcut_asked = True
@@ -304,9 +309,9 @@ class App(ctk.CTk):
         if path.parent == path or path == Path.home():
             messagebox.showwarning("TrCraft", "Bu klasör çok geniş. Yalnızca oyunun kendi klasörünü seç.")
             return
-        game = next((g for g in self.games if g.path.resolve() == path), None)
+        game = stores.owner(self.games, path)
         if game is None:
-            game = scan.Game(path.name, path, "Elle eklendi")
+            game = stores.Game(path.name, path, "Elle eklendi")
             self.games.append(game)
             self.settings.folders.append(str(path))
             self.settings.save()
@@ -360,7 +365,7 @@ class App(ctk.CTk):
 
     # --- tarama ---
 
-    def select(self, game: scan.Game) -> None:
+    def select(self, game: stores.Game) -> None:
         if self.busy:
             return
         self.cancel.set()  # önceki oyunun taraması varsa bırak
@@ -369,6 +374,13 @@ class App(ctk.CTk):
         for path, row in self._rows.items():
             row.configure(fg_color=HOVER if path == str(game.path) else "transparent")
         self.name.configure(text=game.name)
+        if stores.locked(game.path):
+            text = (
+                "Bu oyun Microsoft Store'un kilitli klasöründe (WindowsApps). Windows oradaki dosyaların değişmesine izin "
+                "vermiyor, o yüzden Türkçe yapamıyorum. Oyununa dokunmadım."
+            )
+            self._show(text, YELLOW)
+            return
         self._show("Metin dosyaları aranıyor…", bar=0)
 
         def current() -> bool:
@@ -838,7 +850,7 @@ class App(ctk.CTk):
 
     # --- çevirileri düzeltme ---
 
-    def _corrections(self, game: scan.Game) -> Corrections:
+    def _corrections(self, game: stores.Game) -> Corrections:
         return Corrections(self.data / "ceviri.db", game.name)
 
     def _open_corrections(self) -> None:

@@ -346,16 +346,6 @@ def test_deepl_needs_usable_key(tmp_path):
             _deepl(tmp_path, key)
 
 
-def test_steam_and_epic_detection(tmp_path):
-    lib = tmp_path / "steam"
-    (lib / "steamapps/common/Foo").mkdir(parents=True)
-    (lib / "steamapps/libraryfolders.vdf").write_text(f'"0" {{ "path" "{lib}" }}')
-    (lib / "steamapps/appmanifest_1.acf").write_text('"name" "Foo Game"\n"installdir" "Foo"')
-    assert [g.name for g in scan.steam_games(lib)] == ["Foo Game"]
-    (tmp_path / "a.item").write_text(json.dumps({"DisplayName": "Bar", "InstallLocation": str(lib)}))
-    assert [g.name for g in scan.epic_games(tmp_path)] == ["Bar"]
-
-
 def test_finished_chunks_are_kept_when_another_fails(tmp_path, monkeypatch):
     """DeepL karakteri harcanmış çeviri, başka parça hata verse de önbelleğe girer."""
     import time
