@@ -7,6 +7,7 @@ import pytest
 from trcraft import engine, formats, protect, scan, translate
 from trcraft.backup import Backup
 from trcraft.formats import plain
+from trcraft.model import FormatError, Unit
 
 TR = "Çağrı ğüşiöç İIı"
 
@@ -113,6 +114,12 @@ def test_placeholders_survive_any_translator(text):
         assert out is not None and protect.is_safe(text, out), (batch.__name__, out)
 
 
+def test_button_icons_survive_a_careless_translator():
+    text = "Drag the ◍ with ◆ or use the ◀ or ▶ keys!"
+    out = protect.translate_texts([text], lambda b: [re.sub(r"[^\w\s{}!]", "", t) for t in b])[0]
+    assert re.findall(r"[◍◆◀▶]", out) == list("◍◆◀▶")
+
+
 def test_percent_word_is_not_placeholder():
     assert protect.tokens("50% damage") == []
     assert protect.tokens("100%% sure %d") == ["%%", "%d"]
@@ -147,6 +154,51 @@ def game(tmp_path):
 
 def snapshot(root: Path) -> dict[str, bytes]:
     return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_scan_picks_locale_folder_not_game_data(tmp_path, monkeypatch):
+    """APICO düzeni: metinler locale/ içinde, json/ onlara $ad ile bağlanan oyun verisi."""
+    head = "KEY,NOTES,LINE_EN,LINE_XX,LINE_FR,LINE_IT,LINE_BP\n"
+    rows = "".join(f"$k_{i},,Honey jar {w},XX,Pot {w},Vaso {w},Pote {w}\n" for i, w in enumerate(("one", "two", "three", "four")))
+    quests = [{"id": n, "title": f"$q_{n}", "text": f"$t_{n}", "unlock": ["Next Steps"]} for n in "abcd"]
+    files = {
+        "locale/L_DICTIONARY.csv": head + rows,
+        "locale/L_ERRORS.csv": ",,,,LINE_FR,LINE_IT,LINE_BP\n" + rows,
+        "locale/L_ODD.csv": head.replace("LINE_EN", "LINE_EN - DONT CHANGE HERE") + rows,
+        "json/quests.json": json.dumps(quests),
+        "json/bees.json": '{"a":["forest","coral","murky"]}',
+        "data.win": "",
+    }
+    for rel, text in files.items():
+        (tmp_path / rel).parent.mkdir(exist_ok=True)
+        (tmp_path / rel).write_text(text or "x")
+    real = scan.formats.extract
+    code = [Unit(str(i), f"Loading part {i}") for i in range(5)]
+    monkeypatch.setattr(scan.formats, "extract", lambda name, *a: code if name == "data.win" else real(name, *a))
+    found = {f.rel: (f.count, f.sure) for f in scan.find_text_files(tmp_path).files}
+    assert found == {
+        "locale/L_DICTIONARY.csv": (4, True),
+        "locale/L_ERRORS.csv": (4, True),
+        "locale/L_ODD.csv": (4, True),
+        "json/quests.json": (4, False),
+        "json/bees.json": (3, False),
+        "data.win": (5, False),
+    }
+    for rel in files:  # ayrı dil dosyası yoksa metin data.win içindedir
+        if rel.startswith("locale/"):
+            (tmp_path / rel).unlink()
+    assert {f.rel for f in scan.find_text_files(tmp_path).files if f.sure} == {"data.win"}
+
+
+def test_csv_without_english_column_is_left_alone():
+    for text in ("k,LINE_FR,LINE_IT\nNew Game,Jeu,Gioco\n", "k,note,LINE_FR,LINE_IT\na,Some hint,Jeu,Gioco\nb,,Va,Vai\nc,,Oui,Si\n"):
+        with pytest.raises(FormatError):
+            plain.extract(text.encode(), "t.csv")
+
+
+def test_embedded_json_is_not_text():
+    assert not plain.looks_translatable('{ "item": "sign", "recipe": [{ "item": "planks1", "amount": 2 }] }')
+    assert plain.looks_translatable("{name} gave you [b]honey[/b]")
 
 
 def test_scan_picks_english_only(game):

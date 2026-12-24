@@ -25,6 +25,7 @@ TOKEN = re.compile(
     | \\u[0-9a-fA-F]{4}
     | &(?:[a-zA-Z]{2,8}|\#\d+);                         # &nbsp;
     | \^\d | https?://\S+
+    | [\u2190-\u23ff\u2460-\u27bf\ue000-\uf8ff]          # ◆ ▵ ⑬: çoğu oyunda tuş ya da eşya simgesi
     """,
     re.X,
 )

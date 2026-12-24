@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import formats, risk
@@ -42,8 +42,10 @@ _SKIP_FILES = re.compile(
     r"|eula.*|third.?party.*|requirements|engine|input|graphics|gameusersettings|unitycrash.*)(\.\w+)*$",
     re.I,
 )
-_HINT = re.compile(r"locali[sz]|lang|i18n|l10n|translat|string|dialog|subtitle|text|english|quest|story|conversation", re.I)
-_BUNDLE_HINT = re.compile(r"locali[sz]|lang|string|text|dialog|i2|data\.unity3d$", re.I)
+_PLACE = re.compile(r"local(?:e|i[sz])|lang|i18n|l10n|translat", re.I)  # çevirilerin durduğu yer
+_HINT = re.compile(r"string|dialog|subtitle|text|english|quest|story|conversation", re.I)
+_REFERENCE = re.compile(r"\$\w+")  # metnin kendisi değil, başka dosyadaki metnin adı
+_BUNDLE_HINT = re.compile(r"local(?:e|i[sz])|lang|string|text|dialog|i2|data\.unity3d$", re.I)
 _ALWAYS_SURE = {".rpy", ".rpyc", ".rpa", ".pak", ".po", ".srt", ".vtt", ".locres", ".resx", ".strings", ".lang"}
 _MAX_TEXT = 64 * 1024 * 1024
 _MAX_ENGINE = 2 * 1024 * 1024 * 1024
@@ -89,6 +91,7 @@ def find_text_files(
         if _language(rel) != "other":
             todo.append((path, rel))
     problems: dict[str, str] = {}
+    placed = 0  # dil dosyalarındaki metin sayısı
     for i, (path, rel) in enumerate(todo):
         if cancelled():
             break
@@ -115,8 +118,16 @@ def find_text_files(
         special = is_unity or is_gamemaker or ext in _ALWAYS_SURE or bool(rpgmaker)
         if len(units) < (1 if special else 3):
             continue
-        sure = special or _language(rel) == "en" or bool(_HINT.search(name))
+        place = _language(rel) == "en" or bool(_PLACE.search(name))
+        data = sum(bool(_REFERENCE.fullmatch(u.text)) for u in found) > len(units)
+        sure = special or not data and (place or bool(_HINT.search(name)))
+        if place and sure and not special:
+            placed += len(units)
         result.files.append(TextFile(name, len(units), sure))
+    # Metinleri ayrı dil dosyalarında duran GameMaker oyununun data.win dosyasında kodun kendi yazıları kalır.
+    result.files = [
+        replace(f, sure=False) if f.count <= placed and formats.GAMEMAKER_FILE.match(Path(f.rel).name) else f for f in result.files
+    ]
     result.files.sort(key=lambda f: (not f.sure, -f.count))
     _add_notes(result, problems)
     return result

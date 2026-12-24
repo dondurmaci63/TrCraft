@@ -73,13 +73,14 @@ _MARKUP = re.compile(r"<[^<>]*>|\{[^{}]*\}|\[[^\[\]]*\]|%[-+0#]*\d*(?:\.\d+)?[a-
 _NOT_TEXT = re.compile(
     r"(?:https?://|www\.)\S+$|[\w.-]+@[\w.-]+$|#?[0-9a-fA-F]{6,}$|\S*[_\\/]\S*$|\S+\.\w{2,5}$|[a-z]+[A-Z]\w*$"
 )
+_DATA = re.compile(r'\s*(?:\{\s*"[^"]*"\s*:|\[\s*\{\s*")')  # metnin içine gömülü JSON
 _WORDS = {"true", "false", "null", "none", "nil", "undefined", "utf-8"}
 
 
 def looks_translatable(text: str) -> bool:
     """Oyuncunun okuyacağı bir metin mi, yoksa kimlik/yol/sayı mı?"""
     core = _MARKUP.sub(" ", text).strip()
-    if sum(ch.isalpha() for ch in core) < 2 or core.lower() in _WORDS:
+    if sum(ch.isalpha() for ch in core) < 2 or core.lower() in _WORDS or _DATA.match(text):
         return False
     if " " not in core:
         if _NOT_TEXT.match(core) or (any(c.isdigit() for c in core) and "-" not in core):
@@ -269,6 +270,18 @@ def _csv_rows(text: str, d: str) -> list[list[tuple[int, int, str]]]:
     return rows
 
 
+def _unnamed_english(rows: list[list[tuple[int, int, str]]], langs: list[str | None]) -> int:
+    """Başlığı boş ya da bozuk İngilizce sütunu: çevirilerin solunda, satırların çoğunu dolduran metinler."""
+    if langs.count("other") >= 2:
+        best, col = max(
+            ((len({r[c][2] for r in rows[1:] if len(r) > c and looks_translatable(r[c][2])}), c) for c in range(1, langs.index("other"))),
+            default=(0, 0),
+        )  # ilk sütun anahtardır, hiç seçilmez
+        if best * 2 > len(rows) - 1:
+            return col
+    raise FormatError("İngilizce sütunu bulunamadı")
+
+
 def _spans_csv(text: str, name: str) -> list[Span]:
     first = text.split("\n", 1)[0]
     d = "\t" if name.lower().endswith(".tsv") or "\t" in first else max(",;|", key=first.count)
@@ -286,7 +299,7 @@ def _spans_csv(text: str, name: str) -> list[Span]:
         elif len(header) == 2 and not all(langs):
             col, body = 1, rows
         else:
-            raise FormatError("İngilizce sütunu bulunamadı")
+            col, body = _unnamed_english(rows, langs), rows[1:]
 
     def enc(s: str) -> str:
         return '"' + s.replace('"', '""') + '"' if re.search(r'["\r\n]', s) or d in s else s
