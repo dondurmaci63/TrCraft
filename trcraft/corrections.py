@@ -27,6 +27,8 @@ def _problem(source: str, text: str) -> str:
         parts.append(f"eksik işaret: {shown(want - have)}")
     if have - want:
         parts.append(f"fazla işaret: {shown(have - want)}")
+    if not parts and (odd := protect.changed_marks(source, text)):
+        parts.append(f"özgün metindeki sayısı tutmayan karakter: {' '.join(odd)}")
     detail = "; ".join(parts) or "işaretlerin sırası özgün metindekiyle aynı olmalı"
     return f"Bu haliyle kaydedemem, oyun bozulabilir ({detail})."
 
@@ -60,6 +62,7 @@ class Corrections:
             raise ValueError("Çeviri boş olamaz. Otomatik çeviriye dönmek istiyorsan sıfırla.")
         if "\r\n" in source:  # yazı kutusu yalnız "\n" verir
             text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+        text = protect.clean(source, text)
         if not protect.is_safe(source, text):
             raise ValueError(_problem(source, text))
         with self._lock, self._db:

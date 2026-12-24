@@ -137,4 +137,4 @@ def _add_notes(result: ScanResult, problems: dict[str, str]) -> None:
     if not any(f.sure for f in result.files):
         result.notes += [f"{file}: {why}" for why, file in problems.items()][:3]
     if any(re.search(r"\.(bundle|ab)$", f.rel, re.I) for f in result.files):
-        result.notes.append("Bazı oyunlar değişen .bundle dosyasını reddeder. Oyun açılmazsa orijinale döndür.")
+        result.notes.append("Unity paketlerinin değişiklik denetimi yamalarken kapatılır. Oyun yine de açılmazsa orijinale döndür.")

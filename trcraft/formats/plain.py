@@ -11,6 +11,7 @@ import codecs
 import html
 import json
 import re
+import unicodedata
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import PurePath
@@ -51,18 +52,33 @@ def decode(data: bytes) -> tuple[str, str, bytes]:
     try:
         return data.decode("utf-8"), "utf-8", b""
     except UnicodeDecodeError:
+        if _japanese(data):
+            return data.decode("cp932"), "cp932", b""
         # cp1254, Batı Avrupa kodlamasının Türkçe harfli eşi: kalan baytlar aynen korunur.
         return data.decode("cp1254", "surrogateescape"), "cp1254", b""
 
 
+def _japanese(data: bytes) -> bool:
+    try:
+        text = data.decode("cp932")
+        return len(re.findall("[\u3041-\u30ff]", text)) > 1 and text.encode("cp932") == data
+    except UnicodeError:
+        return False
+
+
+def _ascii(ch: str) -> str:
+    """'ğ' -> 'g'. Karşılığı yoksa boş."""
+    return unicodedata.normalize("NFKD", ch.replace("ı", "i")).encode("ascii", "ignore").decode()
+
+
 def _encode(text: str, enc: str, bom: bytes) -> bytes:
-    if enc == "cp1254":
+    if enc in ("cp1254", "cp932"):
         out = bytearray()
         for ch in text:
             try:
-                out += ch.encode("cp1254", "surrogateescape")
+                out += ch.encode(enc, "surrogateescape")
             except UnicodeEncodeError:
-                out += b"?"
+                out += _ascii(ch).encode() or b"?"
         return bytes(out)
     return bom + text.encode(enc)
 
@@ -209,7 +225,32 @@ def is_rpgmaker(text: str, name: str) -> bool:
     return head.startswith("[") and "null" in head[:20] or '"terms"' in text or '"tilesetId"' in text
 
 
+# Metin değil oyun verisi olan yaygın JSON biçimleri: iskelet, resim atlası, harita, 3B model.
+_JSON_DATA = (("bones", "slots"), ("bones", "skins"), ("frames", "meta"), ("tilesets", "layers"), ("meshes", "accessors"))
+_INK_CHOICE = re.compile(
+    r'\s*,\s*"/str"(?:\s*,\s*"str"\s*,\s*"\^(?:[^"\\]|\\.)*"\s*,\s*"/str")*\s*,\s*"/ev"\s*,\s*\{\s*"\*"'
+)
+
+
+def _spans_ink(text: str, encode: Callable[[str], str]) -> list[Span]:
+    """Derlenmiş Ink hikâyesi: yalnız '^' ile başlayanlar metindir, ötekiler komut ve yer adıdır."""
+    out, tag = [], False
+    last = ""
+    for _path, a, b, value in _json_strings(text):
+        if value in ("#", "/#"):
+            tag = value == "#"
+        # Karşılaştırılan ya da saklanan metin ("evet" gibi) çevrilirse hikâye yanlış dala gider.
+        elif value[:1] == "^" and not tag and (last != "str" or _INK_CHOICE.match(text, b)):
+            out.append(Span(a, b, value[1:], lambda s: encode("^" + s)))
+        last = value
+    return out
+
+
 def _spans_json(text: str, name: str) -> list[Span]:
+    escaped = text.isascii() and re.search(r"\\u[0-9a-fA-F]{4}", text)  # dosya bilerek yalnız ASCII
+    encode = json.dumps if escaped else _json_encode
+    if '"inkVersion"' in text[:400]:
+        return _spans_ink(text, encode)
     found = list(_json_strings(text))
     if is_rpgmaker(text, name):
         try:
@@ -219,11 +260,13 @@ def _spans_json(text: str, name: str) -> list[Span]:
         file = PurePath(name).name
         found = [f for f in found if _rpgmaker_wanted(root, f[0], file)]
     else:
+        if any(all(re.search(rf'"{key}"\s*:\s*[\[{{]', text) for key in pair) for pair in _JSON_DATA):
+            raise FormatError("Oyun verisi, metin değil")
         langs = [{language_of(k) for k in f[0] if isinstance(k, str) and k.lower() not in {"id", "no", "it"}} for f in found]
         if any("en" in s for s in langs):
             found = [f for f, s in zip(found, langs) if "other" not in s]
         found = [f for f in found if not _last_key_skipped(f[0])]
-    return [Span(a, b, v, _json_encode) for _, a, b, v in found]
+    return [Span(a, b, v, encode) for _, a, b, v in found]
 
 
 def _last_key_skipped(path: tuple) -> bool:
@@ -301,7 +344,16 @@ def _spans_csv(text: str, name: str) -> list[Span]:
         else:
             col, body = _unnamed_english(rows, langs), rows[1:]
 
+    # Hiç tırnaklı hücre yoksa oyun satırı büyük olasılıkla ayraçtan düz böler; tırnak eklemek sütunları kaydırır.
+    quoted = any(text[a : a + 1] == '"' for row in rows for a, _, _ in row)
+
     def enc(s: str) -> str:
+        if not quoted:
+            s = _one_line(s)
+            if d == ",":
+                s = re.sub(r"\s*,\s*", " ", re.sub(r"(?<=\d),(?=\d)", ".", s))
+            s = s.replace(d, {";": ",", "|": "/"}.get(d, " "))
+            return re.sub(r'^"+', "", s)
         return '"' + s.replace('"', '""') + '"' if re.search(r'["\r\n]', s) or d in s else s
 
     def enc_quoted(s: str) -> str:
@@ -338,9 +390,34 @@ _PAIR = re.compile(
 )
 
 
+def _properties(source: str, ascii_only: bool, encode: Callable[[str], str]) -> Callable[[str], str]:
+    def run(s: str) -> str:
+        if re.search(r"\{\d", source):  # Java MessageFormat: tek kesme işareti sonraki {0}'ı söndürür
+            s = s.replace("''", "'").replace("'", "''" if "''" in source or "'" not in source else "'")
+        s = encode(s)
+        if ascii_only:
+            s = "".join(c if c.isascii() else "".join(f"\\u{u:04x}" for u in _utf16(c)) for c in s)
+        return s
+
+    return run
+
+
+def _utf16(ch: str) -> list[int]:
+    raw = ch.encode("utf-16-be", "surrogatepass")
+    return [int.from_bytes(raw[i : i + 2], "big") for i in range(0, len(raw), 2)]
+
+
+def _continues(line: str) -> bool:
+    """Satır sonundaki tek ters bölü: değer sonraki satırda sürüyor."""
+    return bool((len(line) - len(line.rstrip("\\"))) & 1)
+
+
 def _spans_pairs(text: str, name: str) -> list[Span]:
     out = []
+    java = name.lower().endswith(".properties")
     for m in _PAIR.finditer(text):
+        if java and (_continues(m.group().rstrip()) or _continues(text[max(0, m.start() - 200) : m.start()].rstrip("\r\n"))):
+            continue
         key = (m.group(1) or m.group(2) or "").strip().lower()
         if key in _SKIP_KEYS:
             continue
@@ -348,6 +425,9 @@ def _spans_pairs(text: str, name: str) -> list[Span]:
             out.append(Span(*m.span(3), m.group(3), _quote_safe))
         elif m.group(4):
             out.append(Span(*m.span(4), m.group(4), _one_line))
+    if java:
+        for s in out:
+            s.encode = _properties(s.text, text.isascii(), s.encode)
     if not out:
         raise FormatError("anahtar=değer satırı yok")
     return out
@@ -367,14 +447,65 @@ def _spans_txt(text: str, name: str) -> list[Span]:
 
 _YAML = re.compile(
     rf"^[ \t]*(?:-[ \t]+)?(?:(\"[^\"\r\n]+\"|'[^'\r\n]+'|[^\s#'\"][^:\r\n]*?):\d*[ \t]+|-[ \t]+)"
-    rf"(?:{_Q}|'((?:[^'\r\n]|'')*)'|([^\s\"'|>&*\[{{#!%@`][^\r\n]*?))[ \t]*(?:#[^\r\n]*)?\r?$",
+    rf"(?:{_Q}|'((?:[^'\r\n]|'')*)'|([^\s\"'|>&*\[{{#!%@`][^\r\n]*?))(?:[ \t]+#[^\r\n]*)?[ \t]*\r?$",
     re.M,
 )
+_YAML_LINE = re.compile(r"([ \t]*(?:-[ \t]+)*)((?:\"[^\"]*\"|'[^']*'|[^\s#'\"\[{][^:]*?):\d*(?:[ \t]+|$))?(.*)")
+
+
+def _yaml_multiline(text: str) -> set[int]:
+    """Birden çok satıra yayılan değerlerin satır başları. Satır satır değiştirilirse YAML bozulur."""
+    lines, pos = [], 0
+    for line in text.splitlines(keepends=True):
+        lines.append((pos, line.rstrip("\r\n")))
+        pos += len(line)
+    skip: set[int] = set()
+    i = 0
+    while i < len(lines):
+        start, line = lines[i]
+        i += 1
+        lead, key, value = _YAML_LINE.match(line).groups()
+        value = re.sub(r"^(?:[&!]\S*\s*)+", "", value.strip())  # &ad ve !tür işaretleri değer değildir
+        if re.match(r"(?:---|\.\.\.)(?:\s|$)|%", line):
+            continue
+        if not value or value[0] == "#":
+            continue
+        base = len(lead) if key else lead.rfind("-") if "-" in lead else len(lead) - 1
+        end = i
+        if value[0] in "\"'":
+            body = re.sub(r"\\.", "", value[1:]) if value[0] == '"' else value[1:].replace("''", "")
+            if value[0] in body:
+                continue
+            while end < len(lines) and value[0] not in lines[end][1]:
+                end += 1
+            end += 1
+        elif value[0] in "[{":
+            depth = sum(value.count(c) for c in "[{") - sum(value.count(c) for c in "]}")
+            while depth > 0 and end < len(lines):
+                depth += sum(lines[end][1].count(c) for c in "[{") - sum(lines[end][1].count(c) for c in "]}")
+                end += 1
+        else:
+            block = value[0] in "|>"
+            while end < len(lines):
+                nxt = lines[end][1]
+                body = nxt.lstrip(" \t")
+                if body and (len(nxt) - len(body) <= base or (not block and body[0] == "#")):
+                    break
+                end += 1
+            while end > i and not lines[end - 1][1].strip():
+                end -= 1
+        if end > i:
+            skip.update(p for p, _ in lines[i - 1 : end])
+            i = end
+    return skip
 
 
 def _spans_yaml(text: str, name: str) -> list[Span]:
     out = []
+    skip = _yaml_multiline(text)
     for m in _YAML.finditer(text):
+        if m.start() in skip:
+            continue
         if (m.group(1) or "").strip("\"' ").lower() in _SKIP_KEYS:
             continue
         if m.group(2) is not None:
@@ -456,29 +587,60 @@ def _spans_srt(text: str, name: str) -> list[Span]:
 
 # --- XML -------------------------------------------------------------------
 
-_XML = re.compile(r"<!--.*?-->|<\?.*?\?>|<!\[CDATA\[(.*?)\]\]>|<(/?[\w:.-]+)((?:\"[^\"]*\"|'[^']*'|[^<>\"'])*)>|([^<]+)", re.S)
+_XML = re.compile(r"<!--.*?-->|<\?.*?\?>|<!DOCTYPE(?:[^<>\[]|\[.*?\]\s*(?=>))*>|<!\[CDATA\[(.*?)\]\]>|<(/?[\w:.-]+)((?:\"[^\"]*\"|'[^']*'|[^<>\"'])*)>|([^<]+)", re.S)
 _XML_ATTR = re.compile(r"\b(text|caption|title|description|tooltip|label)\s*=\s*\"([^\"]*)\"", re.I)
+
+
+_XML_DATA = re.compile(r"<(?:map|tileset|TextureAtlas|svg|plist|font|skeleton|COLLADA|animation)\b")
+_XML_OWN = {"amp", "lt", "gt", "quot", "apos"}
+
+
+def _xml_text(raw: str, narrow: bool, attribute: bool = False) -> tuple[str, Callable[[str], str]]:
+    """(okunan metin, yazma işlevi). DTD'nin tanımladığı &ad; işaretleri olduğu gibi kalır."""
+    own = set(re.findall(r"&([A-Za-z_][\w.-]*);", raw)) - _XML_OWN
+    text = re.sub(r"&(#\d+|#[xX][0-9a-fA-F]+|amp|lt|gt|quot|apos);", lambda m: html.unescape(m.group()), raw)
+
+    def encode(s: str) -> str:
+        s = html.escape(s, quote=attribute).replace("&#x27;", "'")
+        for entity in own:
+            s = s.replace(f"&amp;{entity};", f"&{entity};")
+        if "&#" in raw:
+            s = s.replace("\r", "&#13;").replace("\n", "&#10;")
+        return "".join(c if c.isascii() else f"&#{ord(c)};" for c in s) if narrow else s
+
+    return text, encode
 
 
 def _spans_xml(text: str, name: str) -> list[Span]:
     if not text.lstrip().startswith("<"):
         raise FormatError("XML değil")
+    root = re.search(r"<[A-Za-z]", text)
+    if root and _XML_DATA.match(text, root.start()):
+        raise FormatError("Oyun verisi, metin değil")
+    declared = re.match(r"\s*<\?xml[^>]*?encoding\s*=\s*[\"']([\w-]+)", text)
+    narrow = bool(declared) and not declared.group(1).lower().startswith("utf")
+
+    def cdata(raw: str) -> Callable[[str], str]:
+        def encode(s: str) -> str:
+            s = s.replace("]]>", "]] >")
+            return "".join(c if c.isascii() or c in raw else _ascii(c) for c in s) if narrow else s
+
+        return encode
+
     out, tag = [], ""
     for m in _XML.finditer(text):
         if m.group(2) is not None:
             tag = m.group(2).lower()
             base = m.start(3)
             for a in _XML_ATTR.finditer(m.group(3)):
-                out.append(
-                    Span(base + a.start(2), base + a.end(2), html.unescape(a.group(2)), lambda s: html.escape(s).replace("&#x27;", "'"))
-                )
+                out.append(Span(base + a.start(2), base + a.end(2), *_xml_text(a.group(2), narrow, attribute=True)))
         elif m.group(1) is not None:
-            out.append(Span(*m.span(1), m.group(1), lambda s: s.replace("]]>", "]] >")))
+            out.append(Span(*m.span(1), m.group(1), cdata(m.group(1))))
         elif m.group(4) and m.group(4).strip() and tag.lstrip("/") not in _SKIP_KEYS:
             raw = m.group(4)
             a = m.start(4) + len(raw) - len(raw.lstrip())
             raw = raw.strip()
-            out.append(Span(a, a + len(raw), html.unescape(raw), lambda s: html.escape(s, quote=False)))
+            out.append(Span(a, a + len(raw), *_xml_text(raw, narrow)))
     return out
 
 

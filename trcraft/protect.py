@@ -7,6 +7,7 @@ işaretlerden bölünüp parça parça çevrilir. O yolda işaretler servise hi�
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 from collections.abc import Callable
 
@@ -15,6 +16,8 @@ TOKEN = re.compile(
     r"""
       <[^<>\n]{1,200}>                                  # <b>, <color=#fff>, <br/>
     | \$\{[^{}\n]*\} | \{\{[^{}\n]*\}\} | \{[^{}\n]*\}  # ${x} {{x}} {0} {name}
+    | \{(?:[^{}\n]|\{(?:[^{}\n]|\{[^{}\n]*\})*\})*\}    # {n, plural, one {# elma} other {# elma}}
+    | \|(?:plural|ordinal|gender|hpp)\([^()\n]*\)       # Unreal: {n}|plural(one=...,other=...)
     | \[[^\[\]\n]{1,80}\]                               # [name], [b], [color=red]
     | %\([\w.]+\)[a-zA-Z]                               # %(isim)s
     | %(?:\d+\$)?[-+0\#]*(?:\d+|\*)?(?:\.\d+)?(?:hh|h|ll|l|z)?[sdiufFeEgGxXcp@](?![a-zA-Z])
@@ -30,6 +33,7 @@ TOKEN = re.compile(
     re.X,
 )
 _ORDERED = re.compile(r"%[^\d%(]|<|\{\}|§|\[/|%\d+[a-zA-Z.]")
+_MULTILINE_ICU = re.compile(r"\{\s*\w+\s*,\s*(?:plural|select|selectordinal)\b")
 MARK = re.compile(r"\{\s*(\d+)\s*\}")
 
 BatchTranslate = Callable[[list[str]], list[str]]
@@ -39,9 +43,76 @@ def tokens(text: str) -> list[str]:
     return re.findall(NEWLINE, text) + TOKEN.findall(text)
 
 
+# Çevirmenin kendiliğinden eklediği, oyunun yazı tipinde ya da dosya biçiminde sorun çıkaran işaretler.
+_HIDDEN = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x84\x86-\x9f\xad\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff\ufffd]")
+_PLAIN_MARKS = {
+    "\t": " ", "\x85": " ", "\u2028": " ", "\u2029": " ", "\xa0": " ", "\u2009": " ", "\u202f": " ",
+    "’": "'", "‘": "'", "‚": "'", "‹": "'", "›": "'", "…": "...", "–": "-", "—": "-", ";": ",",
+}  # fmt: skip
+_QUOTES = "“”„«»"
+_SAME = "{}[]<>|\\^"  # sayısı değişirse metni okuyan kod şaşar
+_NOT_MORE = "~@#$_=`*&%"
+
+
+def clean(source: str, text: str) -> str:
+    """Özgün metinde olmayan tırnak ve görünmez karakterleri zararsız eşlerine çevirir. İşaretlere dokunmaz.
+
+    Bazı oyunlar metni kaçışsız biçimde başka bir dosyanın içine yapıştırır; tek bir yeni çift tırnak oyunu kapatır.
+    """
+    bare = TOKEN.sub("", source)
+    curly = "“" in bare
+    opened = False
+
+    def fix(part: str) -> str:
+        nonlocal opened
+        part = unicodedata.normalize("NFC", part.replace("i\u0307", "i"))
+        part = _HIDDEN.sub(lambda m: m.group() if m.group() in source else "", part)
+        out = []
+        for ch in part:
+            if ch in _QUOTES and ch not in bare:
+                ch = '"'
+            if ch == '"' and '"' not in bare:
+                ch = ("”" if opened else "“") if curly else "'"
+                opened = not opened
+            elif ch in _PLAIN_MARKS and ch not in bare:
+                ch = _PLAIN_MARKS[ch]
+            out.append(ch)
+        return "".join(out)
+
+    out, pos = [], 0
+    for m in TOKEN.finditer(text):
+        out += [fix(text[pos : m.start()]), m.group()]
+        pos = m.end()
+    return "".join(out) + fix(text[pos:])
+
+
+_FIRST = re.compile(r"[\s\"'“‘(¿¡*-]*([^\W\d_])")
+
+
+def tidy(source: str, text: str) -> str:
+    """clean + cümle başındaki büyük harf ('Beekeeper' -> 'arıcı' değil 'Arıcı')."""
+    text = clean(source, text)
+    a, b = _FIRST.match(source), _FIRST.match(text)
+    if a and b and a.group(1).isupper() and b.group(1).islower():
+        big = {"i": "İ", "ı": "I"}.get(b.group(1), b.group(1).upper())
+        text = text[: b.start(1)] + big + text[b.end(1) :]
+    return text
+
+
+def changed_marks(source: str, translated: str) -> list[str]:
+    """Metni okuyan kodun özel anlam verebileceği, sayısı değişmiş karakterler."""
+    return [c for c in _SAME if source.count(c) != translated.count(c)] + [
+        c for c in _NOT_MORE if translated.count(c) > source.count(c)
+    ]
+
+
 def is_safe(source: str, translated: str) -> bool:
     """İşaretlerin hepsi duruyor mu ve sırası önemli olanlar aynı sırada mı?"""
-    for number in re.findall(r"(?<![%\w])(\d+)%(?![\w%])", source):  # "90%" Türkçede "%90" yazılır, işaret değildir
+    if source == translated:
+        return True
+    if changed_marks(source, translated) or _MULTILINE_ICU.search(TOKEN.sub("", source)):
+        return False
+    for number in re.findall(r"(?<![%\w])(\d+(?:-\d+)?)%(?![\w%])", source):  # "90%" Türkçede "%90" yazılır, işaret değildir
         if f"%{number}" not in TOKEN.findall(source):
             translated = re.sub(rf"%{number}(?!\d)", f"{number}% ", translated, count=1)
     a, b = tokens(source), tokens(translated)
@@ -109,6 +180,8 @@ def translate_texts(texts: list[str], batch: BatchTranslate) -> list[str | None]
                 continue
             pre, core, post, masked, marks = item
             done = _unmask(jobs[masked], marks)
+            if done is not None:
+                done = tidy(core, done)
             if done is not None and done.strip() and is_safe(core, done):
                 row[i] = pre + done.strip() + post
             else:
@@ -135,7 +208,7 @@ def translate_texts(texts: list[str], batch: BatchTranslate) -> list[str | None]
                 else:
                     built.append(piece)
             row[i] = "".join(built) + post
-        result = "".join(row)
+        result = clean(source, "".join(row))
         out.append(result if is_safe(source, result) else None)
     return out
 

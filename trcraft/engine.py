@@ -6,10 +6,11 @@ import shutil
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from . import formats
 from .backup import Backup, BackupError
-from .formats import plain
+from .formats import addressables, plain
 from .model import FormatError
 from .translate import Cancelled, Translator
 
@@ -61,6 +62,14 @@ def patch(
     before = {out: dict(backup.files[out]) for out in outputs.values() if out in backup.files}
     old_bytes: dict[str, bytes] = {}
     written: list[str] = []
+
+    def keep(out: str) -> None:
+        """Bu dosyaya yazılmak üzere: hata çıkarsa dönülecek hali sakla."""
+        if out in before and out not in old_bytes and backup.target(out).exists():
+            old_bytes[out] = backup.target(out).read_bytes()
+        if out not in written:
+            written.append(out)
+
     try:
         for i, (rel, file_units) in enumerate(units.items()):
             if cancel.is_set():
@@ -75,6 +84,7 @@ def patch(
                 continue
             try:
                 patched = formats.build(rel, backup.target(rel), source, tr)
+                catalog = _open_catalog(backup, rel, source)
             except FormatError as e:
                 result.skipped[rel] = str(e)
                 continue
@@ -85,9 +95,12 @@ def patch(
             need = len(original) + len(patched) + 50_000_000
             if min(shutil.disk_usage(p).free for p in (backup.game_dir, backup.dir.parent)) < need:
                 raise BackupError("Diskte yedek için yeterli yer yok.")
-            if out in before and backup.target(out).exists():
-                old_bytes[out] = backup.target(out).read_bytes()
-            written.append(out)
+            if catalog:
+                if catalog[0] in backup.files and catalog[0] not in written:
+                    before.setdefault(catalog[0], dict(backup.files[catalog[0]]))
+                keep(catalog[0])
+                backup.write(*catalog)
+            keep(out)
             if adds:
                 backup.add(out, patched)
             else:
@@ -99,6 +112,17 @@ def patch(
         raise
     progress(1.0, "Bitti")
     return result
+
+
+def _open_catalog(backup: Backup, rel: str, source: Path) -> tuple[str, bytes, bytes] | None:
+    """Unity'nin değişen paketi reddetmemesi için catalog'da yapılacak değişiklik: (yol, özgün, yeni)."""
+    catalog = addressables.catalog_of(rel, backup.game_dir)
+    if not catalog:
+        return None
+    original_at, target = backup.original_path(catalog), backup.target(catalog)
+    current = target.read_bytes() if target.exists() else original_at.read_bytes()
+    patched = addressables.without_crc(catalog, current, source.stat().st_size)
+    return None if patched == current else (catalog, original_at.read_bytes(), patched)
 
 
 def _rollback(backup: Backup, written: list[str], before: dict[str, dict[str, str]], old_bytes: dict[str, bytes]) -> None:

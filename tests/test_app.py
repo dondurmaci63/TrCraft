@@ -391,19 +391,19 @@ def test_letters_are_automatic_and_flip_with_one_click(bench):
     bench.select()
     assert not bench.app.letters.grid_info()
     bench.translate()
-    assert all(t.startswith("ığş") for t in bench.text().values())
+    assert all(t.startswith("Iğş") for t in bench.text().values())
     assert bench.app.letters.cget("text").startswith("Harfler kutu mu") and bench.app.letters.grid_info()
     count = len(bench.sent)
     bench.app.letters.invoke()
     bench.until(lambda: not bench.app.busy)
-    assert all(t.startswith("igs") for t in bench.text().values()) and len(bench.sent) == count  # yeniden çevrilmedi
+    assert all(t.startswith("Igs") for t in bench.text().values()) and len(bench.sent) == count  # yeniden çevrilmedi
     assert "yerlerine g, i, s" in bench.status and "geri getir" in bench.app.letters.cget("text")
     bench.app.destroy()
     bench.open()
     bench.select()
     bench.app.letters.invoke()
     bench.until(lambda: not bench.app.busy)
-    assert all(t.startswith("ığş") for t in bench.text().values())
+    assert all(t.startswith("Iğş") for t in bench.text().values())
 
 
 def test_missing_letters_are_simplified_without_asking(bench):
@@ -412,7 +412,7 @@ def test_missing_letters_are_simplified_without_asking(bench):
     bench.open()
     bench.select()
     bench.translate()
-    assert all(t.startswith("igs") for t in bench.text().values()) and not bench.asked
+    assert all(t.startswith("Igs") for t in bench.text().values()) and not bench.asked
 
 
 def test_search_hides_rows(bench):

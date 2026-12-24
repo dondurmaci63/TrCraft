@@ -210,6 +210,8 @@ class Translator:
     ) -> list[str | None]:
         """Yer tutucuları koruyarak çevirir. Önceden çevrilenler ve elle düzeltilenler servise gönderilmez."""
         manual = self.corrections.manual() if self.corrections else {}
+        manual = {s: protect.clean(s, t) for s, t in manual.items()}
+        manual = {s: t for s, t in manual.items() if protect.is_safe(s, t)}
         todo = [t for t in texts if t not in manual]
         out = iter(protect.translate_texts(todo, lambda b: self._batch(b, progress, cancel or threading.Event())))
         fixes = _FIXES.get(self.game.casefold(), {})

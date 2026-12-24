@@ -358,9 +358,10 @@ init 999 python:
     import os as _trcraft_os
 
     def _trcraft_install(table):
-        shared = getattr(config, "trcraft_table", None)
+        # Ren'Py tanımadığı config değişkenlerinde hata verir; ortak sözlük bu yüzden kendi adıyla durur.
+        shared = globals().get("_trcraft_table")
         if shared is None:
-            shared = config.trcraft_table = {{}}
+            shared = globals()["_trcraft_table"] = {{}}
 
             def hook(old):
                 def translate(text):
@@ -369,8 +370,11 @@ init 999 python:
 
                 return translate
 
-            config.say_menu_text_filter = hook(getattr(config, "say_menu_text_filter", None))
-            config.replace_text = hook(getattr(config, "replace_text", None))
+            for name in ("say_menu_text_filter", "replace_text"):
+                try:
+                    setattr(config, name, hook(getattr(config, name)))
+                except Exception:  # eski Ren'Py sürümünde bu ayar yok
+                    pass
         shared.update(table)
 
     # .rpy silinip .rpyc eşi kalırsa (geri alma) çeviri uygulanmaz.

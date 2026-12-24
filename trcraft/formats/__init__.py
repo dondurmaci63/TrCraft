@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from pathlib import Path, PurePath
 from types import ModuleType
 
@@ -99,13 +100,27 @@ def build(rel: str, target: Path, original: Path, tr: dict[str, str]) -> bytes:
     data = original.read_bytes()
     if hasattr(module, "extract_path"):
         patched = module.apply_path(target, tr, data)
-        same = [u.id for u in module.extract_path(target, patched)] == [u.id for u in extract(rel, target, original)]
+        same = _matches(extract(rel, target, original), module.extract_path(target, patched), tr)
     else:
         patched = module.apply(data, rel, tr)
         if hasattr(module, "intact"):
             same = module.intact(data, patched, tr)
         else:
-            same = len(module.extract(patched, rel)) == len(extract(rel, target, original))
+            same = _matches(extract(rel, target, original), module.extract(patched, rel), tr)
     if not same:
         raise FormatError("Yamalı dosya denetimi geçemedi, özgün hali bırakıldı")
     return patched
+
+
+def _letters(text: str) -> str:
+    """Kaçış, tırnak ve harf sadeleştirmesinden etkilenmeyen öz."""
+    text = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), text)
+    text = unicodedata.normalize("NFKD", re.sub(r"\\[a-zA-Z]", "", text).casefold()).replace("ı", "i")
+    return "".join(c for c in text if c.isalnum() and c.isascii())
+
+
+def _matches(before: list[Unit], after: list[Unit], tr: dict[str, str]) -> bool:
+    """Yamalı dosyadan aynı sırada aynı metinler okunuyor mu? Kimlikler konuma bağlı olabilir, karşılaştırılmaz."""
+    return len(before) == len(after) and all(
+        _letters(tr.get(old.id, old.text)) == _letters(new.text) for old, new in zip(before, after)
+    )
