@@ -29,7 +29,7 @@ MODEL_URL = "https://huggingface.co/quickmt/quickmt-en-tr"
 ICON = Path(__file__).with_name("simge.ico")
 MAX_ROWS = 2000  # düzeltme listesinde bir kerede görünen satır
 SERVICES = {"deepl": "DeepL", "google": "Google", "local": "Yerel (internetsiz)"}
-_SAVED = ("service", "deepl_key", "letters", "folders", "shortcut_asked")
+_SAVED = ("service", "deepl_key", "simple_letters", "auto_simple", "folders", "shortcut_asked")
 BG, CARD, HOVER = "#14161c", "#1d2029", "#292d3a"
 TEXT, DIM = "#f2f3f7", "#9aa1b2"
 RED, RED_HOVER, GREEN, YELLOW = "#e5384f", "#c52c41", "#3ecf8e", "#f0b849"
@@ -50,7 +50,8 @@ class Settings:
     path: Path
     service: str = ""  # SERVICES'ten biri; boşsa anahtar varsa DeepL, yoksa Google
     deepl_key: str = ""
-    letters: dict[str, bool] = field(default_factory=dict)  # yamalanan oyunda ğ, ı, ş sadeleşti mi
+    simple_letters: dict[str, bool] = field(default_factory=dict)  # kullanıcı bu oyunda harfleri sadeleştirdi mi
+    auto_simple: dict[str, bool] = field(default_factory=dict)  # son yamada uygulama kendisi sadeleştirdi mi
     folders: list[str] = field(default_factory=list)  # elle eklenen oyunlar
     shortcut_asked: bool = False
 
@@ -76,6 +77,13 @@ class Settings:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         body = {name: getattr(self, name) for name in _SAVED}
         self.path.write_text(json.dumps(body, ensure_ascii=False, indent=1), "utf-8")
+
+
+def _letter_names(found: str) -> str:
+    """İletide harfler küçük halleriyle, hep aynı sırayla."""
+    small = found.replace("İ", "ı").lower()
+    order = "ğgıişsçcöoüuâaîû"
+    return ", ".join(sorted(set(small), key=order.find))
 
 
 def friendly(error: BaseException) -> str:
@@ -228,8 +236,10 @@ class App(ctk.CTk):
             self.toggle.grid_remove()
             self._set_details(False)
         self.fix.grid() if fix else self.fix.grid_remove()
-        simple = self.settings.letters.get(str(self.game.path)) if fix and self.game else None
-        if simple is None or all(formats.adds_letters(rel) for rel in self._chosen()):
+        path = str(self.game.path) if self.game else ""
+        simple = self._simple(path)
+        known = simple or path in self.settings.simple_letters
+        if not fix or not path or not known and all(formats.adds_letters(rel) for rel in self._chosen()):
             self.letters.grid_remove()
         else:
             self.letters.configure(text="ğ, ı, ş harflerini geri getir" if simple else "Harfler kutu mu çıkıyor? Düzelt")
@@ -469,13 +479,17 @@ class App(ctk.CTk):
             "Önce oyunu kapatman en iyisi. Yine de devam edeyim mi?"
         )
 
+    def _simple(self, path: str) -> bool:
+        """Harfler oyunda şu an sade mi: son düğme isteği, yoksa son yamada uygulamanın yaptığı."""
+        return self.settings.simple_letters.get(path, self.settings.auto_simple.get(path, False))
+
     def _flip_letters(self) -> None:
         """Türkçe harfler oyunda görünmüyorsa sadeleştirir ya da geri getirir; çeviriler kayıtlıdır."""
         assert self.game
-        self.translate(not self.settings.letters.get(str(self.game.path), False))
+        self.translate(not self._simple(str(self.game.path)))
 
     def translate(self, simple: bool | None = None, small: bool = False) -> None:
-        """simple verilmezse Türkçe harflerin görünüp görünmeyeceğine uygulama bakar. small: büyük model inemedi, küçüğü yeter."""
+        """simple: düğmeyle istenen harf sadeleştirme; verilmezse son istek geçerli. small: büyük model inemedi, küçüğü yeter."""
         assert self.found and self.backup and self.game
         rels, backup, game = self._chosen(), self.backup, self.game
         if self.busy or not rels:
@@ -501,8 +515,6 @@ class App(ctk.CTk):
             return
         self.busy = True
         cancel = self.cancel = threading.Event()
-        if simple is None:
-            simple = self.settings.letters.get(str(game.path))
         service, key = self.settings.engine, self.settings.deepl_key
 
         def stop() -> None:
@@ -545,13 +557,13 @@ class App(ctk.CTk):
 
         def patch(translator: Translator) -> Callable[[], None]:
             try:
-                plain = letters.missing(game.path) if simple is None else simple
+                plain = self.settings.simple_letters.get(str(game.path)) if simple is None else simple
                 result = engine.patch(backup, rels, translator, simple_letters=plain, progress=progress, cancel=cancel)
             except Cancelled:
                 return lambda: self._finished("Durdurdum. Bu turda oyunda hiçbir şey değişmedi.", DIM)
             finally:
                 translator.close()
-            return lambda: self._translated(result, translator.notes, plain)
+            return lambda: self._translated(result, translator.notes, simple)
 
         self._run(work, lambda msg: self._finished(msg, YELLOW))
 
@@ -560,17 +572,22 @@ class App(ctk.CTk):
         self._ready()
         self.status.configure(text=text, text_color=color)
 
-    def _translated(self, r: engine.PatchResult, notes: list[str], simple: bool) -> None:
+    def _translated(self, r: engine.PatchResult, notes: list[str], simple: bool | None) -> None:
         if not r.files:
             why = next(iter(r.skipped.values()), "çevrilecek yeni metin yok")
             self._finished(f"Oyunda bir şey değiştirmedim: {why}.", YELLOW)
             return
         assert self.game
-        self.settings.letters[str(self.game.path)] = simple
+        if simple is not None:  # yalnız düğmeye basılınca hatırlanır
+            self.settings.simple_letters[str(self.game.path)] = simple
+        self.settings.auto_simple[str(self.game.path)] = bool(r.simplified)
         self.settings.save()
         lines = ["Oyunun artık Türkçe! Oyun dilini İngilizce bırak, yazılar Türkçe görünecek."]
-        if simple and not all(formats.adds_letters(rel) for rel in r.files):
-            lines.append("Oyunun yazı tipi ğ, ı, ş göstermediği için yerlerine g, i, s yazdım.")
+        if r.added:
+            lines.append(f"Oyunun yazı tipinde olmayan {_letter_names(r.added)} harflerini ekledim.")
+        if r.simplified:
+            plain = _letter_names(letters.simplify(r.simplified, r.simplified))
+            lines.append(f"Oyunun yazı tipi {_letter_names(r.simplified)} göstermediği için yerlerine {plain} yazdım.")
         if r.kept:
             lines.append(f"{r.kept} metni bozmamak için İngilizce bıraktım.")
         if r.skipped:

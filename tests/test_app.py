@@ -384,20 +384,25 @@ def test_patched_file_stays_chosen_after_reopen(bench):
     assert bench.app._chosen() == ["en.json"]
 
 
-def test_letters_are_automatic_and_flip_with_one_click(bench):
+def _no_fonts(_game, _read, _cancel):
+    return ui.engine.letters.Plan()
+
+
+def test_letters_stay_until_the_button_is_pressed(bench):
     bench.patch.setattr(translate, "_google", lambda texts, _s: (bench.sent.extend(texts), ["ığş " + t for t in texts])[1])
-    bench.patch.setattr(ui.letters, "missing", lambda _d: False)
+    bench.patch.setattr(ui.engine.letters, "plan", _no_fonts)
+    (bench.data / "ayarlar.json").write_text(json.dumps({"letters": {str(bench.dir): True}}), "utf-8")  # eski sürümün kaydı
     bench.open()
     bench.select()
     assert not bench.app.letters.grid_info()
     bench.translate()
-    assert all(t.startswith("Iğş") for t in bench.text().values())
+    assert all(t.startswith("Iğş") for t in bench.text().values()) and not bench.app.settings.simple_letters
     assert bench.app.letters.cget("text").startswith("Harfler kutu mu") and bench.app.letters.grid_info()
     count = len(bench.sent)
     bench.app.letters.invoke()
     bench.until(lambda: not bench.app.busy)
     assert all(t.startswith("Igs") for t in bench.text().values()) and len(bench.sent) == count  # yeniden çevrilmedi
-    assert "yerlerine g, i, s" in bench.status and "geri getir" in bench.app.letters.cget("text")
+    assert "yerlerine g, s yazdım" in bench.status and "geri getir" in bench.app.letters.cget("text")
     bench.app.destroy()
     bench.open()
     bench.select()
@@ -408,11 +413,31 @@ def test_letters_are_automatic_and_flip_with_one_click(bench):
 
 def test_missing_letters_are_simplified_without_asking(bench):
     bench.patch.setattr(translate, "_google", lambda texts, _s: ["ığş " + t for t in texts])
-    bench.patch.setattr(ui.letters, "missing", lambda _d: True)
+    bench.patch.setattr(ui.engine.letters, "plan", lambda _g, _r, _c: ui.engine.letters.Plan(plain="ğş"))
     bench.open()
     bench.select()
     bench.translate()
     assert all(t.startswith("Igs") for t in bench.text().values()) and not bench.asked
+    assert "ğ, ş göstermediği için yerlerine g, s" in bench.status and not bench.app.settings.simple_letters
+    assert "geri getir" in bench.app.letters.cget("text")  # son söz kullanıcının
+    bench.app.letters.invoke()
+    bench.until(lambda: not bench.app.busy)
+    assert all(t.startswith("Iğş") for t in bench.text().values()) and "Harfler kutu mu" in bench.app.letters.cget("text")
+
+
+def test_added_letters_are_reported(bench):
+    def plan(_game, _read, _cancel):
+        found = ui.engine.letters.Plan()
+        found.add(ui.engine.FontFix("yazi.ttf", "ğĞıİşŞ", lambda data: data + b"!"), "ttf")
+        return found
+
+    (bench.dir / "yazi.ttf").write_bytes(b"yazi")
+    bench.patch.setattr(ui.engine.letters, "plan", plan)
+    bench.open()
+    bench.select()
+    bench.translate()
+    assert (bench.dir / "yazi.ttf").read_bytes() == b"yazi!"
+    assert "Oyunun yazı tipinde olmayan ğ, ı, ş harflerini ekledim." in bench.status
 
 
 def test_search_hides_rows(bench):

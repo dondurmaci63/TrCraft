@@ -7,7 +7,9 @@ import struct
 import lz4.block
 import pytest
 import UnityPy
+from UnityPy.helpers.TypeTreeHelper import write_typetree
 from UnityPy.helpers.TypeTreeNode import TypeTreeNode
+from UnityPy.streams import EndianBinaryWriter
 
 from trcraft.formats import plain, unity
 from trcraft.model import FormatError
@@ -17,7 +19,15 @@ TR = "Çığ İnişi öşü {0}"
 
 # --- typetree tanımı: str, int, [eleman] ve {alan: tür} ---
 def nodes(name, spec, level, out):
-    if spec is str:
+    if isinstance(spec, TypeTreeNode):  # UnityPy'nin kendi (gerçek) düzeni
+        out += [(n.m_Level, n.m_Type, n.m_Name, n.m_MetaFlag or 0) for n in spec.traverse()]
+        return out
+    if spec is float:
+        out.append((level, "float", name, 0))
+    elif spec is bytes:
+        out.append((level, "TypelessData", name, 0x4000))
+        out += [(level + 1, "int", "size", 0), (level + 1, "UInt8", "data", 0)]
+    elif spec is str:
         out.append((level, "string", name, 0))
         out.append((level + 1, "Array", "Array", 0x4000))
         out += [(level + 2, "int", "size", 0), (level + 2, "char", "data", 0)]
@@ -39,6 +49,14 @@ def encode(spec, value):
     def pad(raw):
         return raw + b"\0" * (-len(raw) % 4)
 
+    if isinstance(spec, TypeTreeNode):
+        writer = EndianBinaryWriter(endian="<")
+        write_typetree(value, spec, writer)
+        return writer.bytes
+    if spec is float:
+        return struct.pack("<f", value)
+    if spec is bytes:
+        return struct.pack("<i", len(value)) + pad(value)
     if spec is str:
         raw = value.encode("utf-8", "surrogateescape")
         return struct.pack("<i", len(raw)) + pad(raw)

@@ -1,5 +1,6 @@
 ctranslate2==4.9.4
 customtkinter==6.0.0
+fonttools==4.69.1
 pillow==13.0.0
 sentencepiece==0.2.3
 TypeTreeGeneratorAPI==0.0.10

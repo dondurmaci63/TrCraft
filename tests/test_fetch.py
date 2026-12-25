@@ -174,3 +174,24 @@ def test_errors(site, tmp_path):
     site.url = "http://127.0.0.1:9/x"
     with pytest.raises(fetch.Offline):
         get(site, tmp_path / "p")
+
+
+def test_broken_proxy_is_bypassed(site, tmp_path, monkeypatch):
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    for name in ("http_proxy", "HTTP_PROXY"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    get(site, tmp_path / "p")
+    assert (tmp_path / "p").read_bytes() == BODY
+    assert fetch.read(site.url) == BODY
+
+
+def test_curl_is_windows_own_and_https_only(monkeypatch, tmp_path):
+    exe = tmp_path / "System32" / "curl.exe"
+    exe.parent.mkdir()
+    exe.write_bytes(b"")
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    monkeypatch.setattr(fetch.sys, "platform", "win32")
+    command = fetch._curl("https://ornek/dosya")
+    assert command[0] == str(exe) and command[-1] == "https://ornek/dosya" and "=https" in command
+    assert fetch._curl("http://ornek/dosya") is None

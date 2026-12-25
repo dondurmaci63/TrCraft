@@ -93,8 +93,18 @@ _DATA = re.compile(r'\s*(?:\{\s*"[^"]*"\s*:|\[\s*\{\s*")')  # metnin içine göm
 _WORDS = {"true", "false", "null", "none", "nil", "undefined", "utf-8"}
 
 
+def _alphabet(text: str) -> bool:
+    """Yazı tipinin harf dizisi ("AaBbCc...", "ABCDEF...") ya da simge listesi mi? Çevrilirse oyunun yazısı bozulur."""
+    if len(text) < 20:
+        return False
+    letters = "".join(dict.fromkeys(c for c in text.lower() if "a" <= c <= "z"))
+    return "abcdefghijklmnop" in letters or (len(set(text)) > 20 and sum(c.isalpha() for c in text) * 8 < len(text))
+
+
 def looks_translatable(text: str) -> bool:
     """Oyuncunun okuyacağı bir metin mi, yoksa kimlik/yol/sayı mı?"""
+    if _alphabet(text):
+        return False
     core = _MARKUP.sub(" ", text).strip()
     if sum(ch.isalpha() for ch in core) < 2 or core.lower() in _WORDS or _DATA.match(text):
         return False

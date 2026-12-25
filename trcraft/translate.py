@@ -17,7 +17,7 @@ from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import protect
+from . import protect, quality
 
 if TYPE_CHECKING:  # local.py bu modülü kullanır; çalışırken yalnız gerekince yüklenir
     from . import local
@@ -26,6 +26,10 @@ if TYPE_CHECKING:  # local.py bu modülü kullanır; çalışırken yalnız gere
 
 # Ücretsiz ve Pro anahtarların adresi ayrı. ":fx" ile biten anahtar ücretsiz hesabındır.
 _GRACE = 10  # bir parça hata verince yoldaki öbür isteklerin beklendiği en uzun süre (sn)
+# Şüpheli çevirileri ikinci kez sorma sınırları
+_SECOND_SECONDS = 90
+_SECOND_MOST = 300  # metin
+_SECOND_DEEPL = 10_000  # oyun başına ömür boyu DeepL karakteri
 DEEPL_HOSTS = ("https://api-free.deepl.com", "https://api.deepl.com")
 
 
@@ -212,13 +216,120 @@ class Translator:
         manual = self.corrections.manual() if self.corrections else {}
         manual = {s: protect.clean(s, t) for s, t in manual.items()}
         manual = {s: t for s, t in manual.items() if protect.is_safe(s, t)}
-        todo = [t for t in texts if t not in manual]
-        out = iter(protect.translate_texts(todo, lambda b: self._batch(b, progress, cancel or threading.Event())))
-        fixes = _FIXES.get(self.game.casefold(), {})
-        results = [manual[t] if t in manual else fixes.get(t, next(out)) for t in texts]
+        cancel = cancel or threading.Event()
+        ready = self._ready([t for t in texts if t not in manual])
+        todo = [t for t in texts if t not in manual and t not in ready]
+        done = dict(zip(todo, protect.translate_texts(todo, lambda b: self._batch(b, progress, cancel)), strict=True))
+        if self.source in ("en", "auto"):
+            done = self._second(done, cancel)
+            done = {s: t if t is None else quality.polish(s, t) for s, t in done.items()}
+            done = quality.unify_terms(done, {**done, **ready, **manual})
+        done |= ready | manual
+        results = [done[t] for t in texts]
         if self.corrections:
             self.corrections.record({t: done for t, done in zip(texts, results) if done is not None})
         return results
+
+    def _ready(self, texts: list[str]) -> dict[str, str]:
+        """Servise sormaya gerek olmayanlar: oyuna özel düzeltme, bilinen menü yazısı, Latince tür adı."""
+        ready = {t: v for t, v in _FIXES.get(self.game.casefold(), {}).items() if t in texts}
+        if self.source not in ("en", "auto"):
+            return ready
+        from . import local
+
+        kept = quality.species(texts)
+        for t in texts:
+            if t in ready:
+                continue
+            term = local._term(t)
+            if term is not None:
+                ready[t] = term
+            elif t in kept:
+                ready[t] = t
+        return ready
+
+    def _second(self, done: dict[str, str | None], cancel: threading.Event) -> dict[str, str | None]:
+        """Şüpheli çeviriyi yeniden sorar; yalnız daha az şüpheliyse değiştirir. Hata yamayı düşürmez."""
+        if self.engine == "local" or self._offline or self._google_error:
+            return done
+        bad = [s for s, t in done.items() if t is not None and quality.problems(s, t)]
+        if not bad:
+            return done
+        scope = f"ikinci:{self.engine}:{self.game}:{int(_usable(self.key))}|{self.source}|"
+        out, left = dict(done), []
+        for s in bad:
+            with self._lock:
+                row = self._db.execute("SELECT v FROM ceviri WHERE k=?", (scope + s,)).fetchone()
+            if row is None:
+                left.append(s)
+            elif len(quality.problems(s, row[0])) < len(quality.problems(s, out[s])) and protect.is_safe(s, row[0]):
+                out[s] = row[0]
+        stop = threading.Event()
+
+        def ask(source: str) -> str:
+            best, complete = out[source], True
+            alone = lambda batch: [_google([x], self.source)[0] for x in batch]  # noqa: E731
+            steps = [(source, alone)]
+            # Aynen kalmış kısa ad büyük olasılıkla özel addır: zorlanıp çevrilmesin, yalnız tek başına sorulur.
+            short = len(source.split()) <= 3 and not re.search(r"[.!?]", source) and not quality.shouted(source)
+            proper = best == source and short
+            if not proper and (quality.shouted(source) or quality.titled(source)):
+                calm = quality.outside_tokens(source, str.lower)
+                steps.append((re.sub(r"[a-z]", lambda m: m.group().upper(), calm, count=1), alone))
+            if not proper and _usable(self.key):
+                steps.append((source, self._second_deepl))
+            for text, service in steps:
+                if stop.is_set() or not quality.problems(source, best):
+                    break
+                try:
+                    found = protect.translate_texts([text], service)[0]
+                except Exception:  # ikinci tur isteğe bağlı: eldeki çeviri kalır, sonraki yamada yine denenir
+                    complete = False
+                    if service is alone:
+                        stop.set()
+                    continue
+                if found is None:
+                    continue
+                found = quality.polish(source, found)
+                if protect.is_safe(source, found) and len(quality.problems(source, found)) < len(quality.problems(source, best)):
+                    best = found
+            if complete and not stop.is_set():
+                with self._lock:
+                    if not self._closed:
+                        with self._db:
+                            self._db.execute("INSERT OR REPLACE INTO ceviri VALUES (?,?)", (scope + source, best))
+            return best
+
+        pool = ThreadPoolExecutor(4)
+        jobs = {pool.submit(ask, s): s for s in left[:_SECOND_MOST]}
+        pending, until = set(jobs), time.monotonic() + _SECOND_SECONDS
+        try:
+            while pending and time.monotonic() < until:
+                ready, pending = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+                for job in ready:
+                    if job.exception() is None:
+                        out[jobs[job]] = job.result()
+                if cancel.is_set():
+                    raise Cancelled
+        finally:
+            stop.set()
+            pool.shutdown(wait=False, cancel_futures=True)
+        return out
+
+    def _second_deepl(self, texts: list[str]) -> list[str]:
+        """İkinci turun DeepL isteği; oyunun payı ya da anahtarın hakkı bittiyse hata verir."""
+        key, size = f"ikinci-harcama|{self.game}", sum(map(len, texts))
+        with self._lock:
+            row = self._db.execute("SELECT v FROM ceviri WHERE k=?", (key,)).fetchone()
+            spent = int(row[0]) if row else 0
+            if spent + size > _SECOND_DEEPL:
+                raise TranslateError("İkinci tur için DeepL payı doldu.")
+            with self._db:
+                self._db.execute("INSERT OR REPLACE INTO ceviri VALUES (?,?)", (key, str(spent + size)))
+        out = self._deepl(texts)
+        if out is None or len(out) != len(texts):
+            raise TranslateError(_QUOTA)
+        return out
 
     def _call(self, chunk: list[str], cancel: threading.Event) -> tuple[str, list[str]]:
         """(kullanılan servis, çeviriler)"""

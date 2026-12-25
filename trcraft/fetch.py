@@ -8,6 +8,9 @@ from __future__ import annotations
 
 import hashlib
 import http.client
+import os
+import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -64,6 +67,85 @@ def _open(url: str, start: int = 0, end: int | None = None):
     return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=30)
 
 
+def _direct(url: str, start: int = 0):
+    """Sistem vekilini atlayan bağlantı: bozuk ya da kapalı bir vekil ayarı indirmeyi engellemesin."""
+    headers = {"User-Agent": "TrCraft"}
+    if start:
+        headers["Range"] = f"bytes={start}-"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(urllib.request.Request(url, headers=headers), timeout=30)
+
+
+def _curl(url: str) -> list[str] | None:
+    """Windows'un kendi curl.exe'siyle komut; yoksa ya da adres https değilse None. PATH'te aranmaz."""
+    exe = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "curl.exe"
+    if sys.platform != "win32" or not url.startswith("https://") or not exe.is_file():
+        return None
+    safe = ["--fail", "--location", "--proto", "=https", "--proto-redir", "=https", "--silent"]
+    slow = ["--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60"]
+    return [str(exe), *safe, *slow, "--user-agent", "TrCraft", url]
+
+
+def read(url: str) -> bytes:
+    """Küçük dosya: olağan yol, vekilsiz bağlantı, sonra curl. Sunucunun HTTP hatası olduğu gibi çıkar."""
+    try:
+        with _open(url) as r:
+            return r.read()
+    except urllib.error.HTTPError as e:
+        if e.code != 407:  # vekil parola istiyorsa öbür yollar denenir
+            raise
+        first: Exception = e
+    except (OSError, http.client.HTTPException) as e:
+        first = e
+    try:
+        with _direct(url) as r:
+            return r.read()
+    except (OSError, http.client.HTTPException):
+        pass
+    if command := _curl(url):
+        try:
+            done = subprocess.run(command, capture_output=True, timeout=90, creationflags=_HIDDEN)
+            if done.returncode == 0:
+                return done.stdout
+        except (OSError, subprocess.SubprocessError):
+            pass
+    raise first
+
+
+_HIDDEN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _by_curl(url: str, part: Path, size: int, progress: Callable[[int], None], cancel: threading.Event) -> bool:
+    command = _curl(url)
+    if not command:
+        return False
+    try:
+        process = subprocess.Popen(
+            [*command[:-1], "--continue-at", "-", "--output", str(part), command[-1]],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=_HIDDEN,
+        )
+    except OSError:
+        return False
+    try:
+        while process.poll() is None:
+            if cancel.wait(0.2):
+                raise Stopped
+            progress(min(size_of(part), size))
+            if size_of(part) > size:
+                break
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    if size_of(part) > size:
+        part.unlink()
+        raise Broken
+    return process.returncode == 0 and size_of(part) == size
+
+
 def fetch(url: str, part: Path, size: int, sha: str, progress: Callable[[int], None], cancel: threading.Event) -> None:
     """`part` dosyasını tamamlar ve doğrular; bozuksa siler. Disk hatası OSError olarak çıkar."""
     if size_of(part) > size:
@@ -75,7 +157,17 @@ def fetch(url: str, part: Path, size: int, sha: str, progress: Callable[[int], N
         except NoRange:
             pass  # inen kısım diskte; tek bağlantı sürdürür, olmuyorsa sebebini o bildirir
     if digest is None:
-        _single(url, part, size, progress, cancel)
+        try:
+            _single(url, part, size, progress, cancel)
+        except (Offline, Refused) as first:
+            # İkinci yöntem: vekilsiz bağlantı, o da olmazsa curl. Hiçbiri olmazsa ilk hata bildirilir.
+            if isinstance(first, Refused) and first.code != 407:
+                raise
+            try:
+                _single(url, part, size, progress, cancel, _direct)
+            except (Offline, Refused):
+                if not _by_curl(url, part, size, progress, cancel):
+                    raise first from None
         digest = sha_of(part)
     if digest != sha:
         part.unlink()
@@ -192,7 +284,9 @@ def _parallel(url: str, part: Path, size: int, progress: Callable[[int], None], 
     return digest.hexdigest()
 
 
-def _single(url: str, part: Path, size: int, progress: Callable[[int], None], cancel: threading.Event) -> None:
+def _single(
+    url: str, part: Path, size: int, progress: Callable[[int], None], cancel: threading.Event, opened: Callable | None = None
+) -> None:
     failures = 0
     while (start := size_of(part)) != size:
         if start > size:
@@ -200,7 +294,7 @@ def _single(url: str, part: Path, size: int, progress: Callable[[int], None], ca
             continue
         error: Exception | None = None
         try:
-            with _open(url, start) as r:
+            with (opened or _open)(url, start) as r:
                 resumed = r.status == 206 and r.headers.get("Content-Range", "").startswith(f"bytes {start}-")
                 if r.status == 206 and not resumed:
                     part.unlink(missing_ok=True)  # istemediğimiz bir aralık geldi: baştan

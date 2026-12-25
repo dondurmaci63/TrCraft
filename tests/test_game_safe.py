@@ -269,10 +269,10 @@ def test_addressables_rolls_back_with_the_bundle(tmp_path, monkeypatch):
     engine.patch(backup, RELS[:1], Turkish())
     before, real = snap(root), Backup.write
 
-    def write(self, rel, original, patched):
+    def write(self, rel, original, patched, font=""):
         if rel == RELS[1]:
             raise OSError("disk")
-        real(self, rel, original, patched)
+        real(self, rel, original, patched, font)
 
     monkeypatch.setattr(Backup, "write", write)
     with pytest.raises(OSError):
@@ -330,10 +330,10 @@ def test_shared_catalog_rolls_back_to_original_on_first_patch(tmp_path, monkeypa
     real = Backup.write
     before = snap(root)
 
-    def write(self, rel, original, patched):
+    def write(self, rel, original, patched, font=""):
         if rel == RELS[1]:
             raise OSError("disk")
-        real(self, rel, original, patched)
+        real(self, rel, original, patched, font)
 
     monkeypatch.setattr(Backup, "write", write)
     backup = Backup(tmp_path / "yedek", root)

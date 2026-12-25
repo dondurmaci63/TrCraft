@@ -17,9 +17,10 @@ def check(model: str = "") -> None:
     from TypeTreeGeneratorAPI import TypeTreeGenerator
     from UnityPy.helpers.Tpk import get_typetree_node  # noqa: F401
 
-    from trcraft import app, local, shortcut
-    from trcraft.formats import gmfont, locres, pak, renpy, unity  # noqa: F401
+    from trcraft import app, letters, local, shortcut, ttf
+    from trcraft.formats import gmfont, gmqoi, gmsprite, locres, pak, renpy, renpyfont, unity, unityfont  # noqa: F401
 
+    assert letters.plan and not ttf.lacks(b"")  # fontTools da paketin içinde
     TypeTreeGenerator("2021.3.1f1")
     urllib.request.urlopen("https://github.com", timeout=60).close()  # güncelleme ve çeviri için HTTPS
     assert app.ICON.is_file()

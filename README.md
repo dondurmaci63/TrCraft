@@ -28,8 +28,11 @@ gönderilir; Yerel seçiliyken hiçbir metin bilgisayarından çıkmaz.
 | --- | --- |
 | Unity | Bazı oyunlar değişen dosyayı reddedebilir |
 | Unreal Engine | Şifreli, imzalı ve Oodle ile sıkıştırılmış paketler hariç |
-| GameMaker (`data.win`) | Eksik Türkçe harfler yazı tipine eklenir. YYC ile derlenmiş oyunlar hariç |
+| GameMaker (`data.win`) | YYC ile derlenmiş oyunlar hariç |
 | Ren'Py, RPG Maker MV/MZ ve açık metin dosyaları | JSON, XML, CSV, INI, PO, SRT… |
+
+Oyunun yazı tipinde ğ, ı, ş gibi harfler yoksa TrCraft onları yazı tipine ekler (TTF, OTF, BMFont, GameMaker, Unity ve Ren'Py).
+Ekleyemediği yerde benzer düz harfi yazar.
 
 Godot ve RPG Maker VX Ace henüz desteklenmiyor. Microsoft Store'un kilitli `WindowsApps` klasöründeki oyunlar da
 Türkçeleştirilemez: Windows oradaki dosyaların değişmesine izin vermez. Xbox uygulamasının `XboxGames` klasörüne kurdukları çalışır.

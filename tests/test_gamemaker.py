@@ -7,7 +7,7 @@ import pytest
 from PIL import Image, ImageDraw
 
 from trcraft.formats import gamemaker as gm
-from trcraft.formats import gmfont, module_for
+from trcraft.formats import gmfont, gmqoi, module_for
 from trcraft.model import FormatError
 
 LETTERS = "".join(map(chr, range(33, 127)))
@@ -48,7 +48,8 @@ def atlas() -> tuple[bytes, list[tuple]]:
     return out.getvalue(), glyphs
 
 
-def build(version: int = 15, code: bool = True, major: int = 1, fields: int = 1, names: bool = False) -> bytes:
+def build(version: int = 15, code: bool = True, major: int = 1, fields: int = 1, names: bool = False, qoi: bool = False,
+          tall: int = 128) -> bytes:
     png, glyphs = atlas()
     strings = [t for _, t in CALLS] + [COMPARED] + sorted({f for f, _ in CALLS}) + ["fnt"]
     if names:
@@ -63,7 +64,8 @@ def build(version: int = 15, code: bool = True, major: int = 1, fields: int = 1,
         return base
 
     chunk("GEN8", lambda b: bytes([0, version]) + bytes(42) + u32(major) + bytes(80))
-    tpag = chunk("TPAG", lambda b: u32(1, b + 8) + struct.pack("<11H", 0, 0, 256, 128, 0, 0, 256, 128, 256, 128, 0) + b"\0\0") + 8
+    rect = struct.pack("<11H", 0, 0, 256, tall, 0, 0, 256, tall, 256, tall, 0)
+    tpag = chunk("TPAG", lambda b: u32(1, b + 8) + rect + b"\0\0") + 8
 
     def font(b):
         head = u32(0, 0, 12, 0, 0, 32, 126, tpag, 0, 0)
@@ -119,7 +121,16 @@ def build(version: int = 15, code: bool = True, major: int = 1, fields: int = 1,
     def txtr(b):
         head = b + 12 + 4 * fields  # resim adresinden önceki alan sayısı sürüme göre değişir
         image = head + (-head % 128)
-        return u32(1, b + 8, *[0] * fields, image) + b"\0" * (image - head) + png + b"\0" * (-(image + len(png)) % 128)
+        blob = png
+        if qoi:  # 2022.9+ kaydı: ölçek, mip, boy, en, boy, sıra, adres
+            picture = Image.open(io.BytesIO(png)).convert("RGBA")
+            wide = Image.new("RGBA", (512, 256), (255, 255, 255, 0))
+            wide.paste(picture, (0, 0))
+            blob = gmqoi.encode(512, 256, wide.tobytes(), b"2zoq\0\2\0\1\0\0\0\0BZh9")
+            head = b + 36
+            image = head + (-head % 128)
+            return u32(1, b + 8, 1, 0, len(blob), 512, 256, 0, image) + b"\0" * (image - head) + blob + b"\0" * (-len(blob) % 128)
+        return u32(1, b + 8, *[0] * fields, image) + b"\0" * (image - head) + blob + b"\0" * (-(image + len(blob)) % 128)
 
     chunk("TXTR", txtr)
     chunk("AUDO", lambda b: u32(1, b + 8, 5) + b"sound")
@@ -188,6 +199,7 @@ def test_plain_letters_when_font_cannot_be_drawn(monkeypatch):
         raise ValueError
 
     monkeypatch.setattr(gmfont, "_texture_entries", broken)
+    monkeypatch.setattr(gmfont, "Atlas", broken)
     data = build()
     i = ids(data)["Press any key to start"]
     f = gm._parse(gm.apply(data, "data.win", {i: "Işığı aç"}))
@@ -240,3 +252,49 @@ def test_build_accepts_turkish_and_refuses_damage(tmp_path):
     at = f.pointers[int(ids(build())["Press any key to start"]) + 2] + 4  # çevrilmeyen bir metin
     assert not gm.intact(build(), new[:at] + b"?" + new[at + 1 :], tr)
     assert not gm.intact(build(), new[:-1], tr)
+
+
+@pytest.mark.parametrize("tall", [128, 96])  # 128: resimde boş satır var; 96: aynı sayfada başka yere taşınır
+def test_letters_go_into_free_space_of_qoi_texture(tall):
+    data = build(qoi=True, tall=tall)
+    tr = {ids(data)["Press any key to start"]: "ığŞİĞ şç"}
+    new = gm.apply(data, "data.win", tr)
+    assert gm.intact(data, new, tr)
+    a, b = gm._parse(data), gm._parse(new)
+    f = gm._parse(new)
+    assert f.raw(f.pointers[int(next(iter(tr)))] + 4).decode() == "ığŞİĞ şç"
+    font = gmfont._fonts(new, b.chunks["FONT"][0])[0]
+    assert {ord(c) for c in "ığŞİĞşç"} <= font.glyphs.keys()
+    x, y, w, h, *_ = struct.unpack_from("<11H", new, font.tpag)
+    assert (h == tall and y == 0) if tall == 128 else (y >= tall or x >= 256)
+    atlas = gmfont.Atlas(new, b.chunks)
+    g = font.glyphs[ord("ğ")]
+    assert atlas.image(0).crop((x + g.x, y + g.y, x + g.x + g.w, y + g.y + g.h)).getbbox()
+    entry = struct.unpack_from("<I", new, b.chunks["TXTR"][0] + 4)[0]
+    size, image = struct.unpack_from("<I", new, entry + 8)[0], struct.unpack_from("<I", new, entry + 24)[0]
+    assert gmqoi.length(new[image:]) == size and image % 128 == 0
+    at = b.u32(b.chunks["AUDO"][0] + 4)
+    assert new[at : at + 9] == u32(5) + b"sound"
+    broken = bytearray(new)  # eski harflerin bulunduğu resim bozulursa denetim yakalar
+    picture = gmfont._open_page(new[image:])
+    picture.putpixel((2, 5), (1, 2, 3, 4))
+    blob = gmqoi.encode(512, 256, picture.tobytes(), new[image:])
+    broken[image : image + len(blob)] = blob
+    assert len(blob) > size + 127 or not gm.intact(data, bytes(broken[: len(new)]), tr)
+    assert a.chunks["CODE"] == b.chunks["CODE"]
+
+
+def test_qoi_round_trip():
+    img = Image.new("RGBA", (200, 100), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+    for i in range(60):
+        draw.line((i * 3, 0, 199 - i, 99), fill=(i * 4, 255 - i, i * 7 % 256, 255 - i * 3))
+    wide = Image.new("RGBA", (200, 200), (0, 0, 0, 0))  # uzun tekrar: sayaç sınırını aşar
+    wide.paste(img, (0, 0))
+    for like in (b"fioq", b"2zoq\0\0\0\0BZh9", b"2zoq\0\0\0\0\0\0\0\0BZh9"):
+        blob = gmqoi.encode(200, 200, wide.tobytes(), like)
+        assert blob[:4] == like[:4] and gmqoi.length(blob + b"\0" * 50) == len(blob)
+        assert gmqoi.decode(blob) == (200, 200, bytearray(wide.tobytes()))
+        for bad in (blob[:-3], blob[:8], b"fioq" + blob[4:12]):
+            with pytest.raises(FormatError):
+                gmqoi.decode(bad)

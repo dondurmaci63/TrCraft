@@ -224,6 +224,16 @@ _TERMS = {
     "double jump": "Çift Zıplama", "total stars": "Toplam Yıldız", "total time": "Toplam Süre", "best time": "En İyi Süre",
     "rebind keyboard": "Klavye Tuşlarını Değiştir", "rebind controller": "Kol Tuşlarını Değiştir",
     "flash intensity": "Parlama Şiddeti", "special thanks": "Özel Teşekkürler", "boss rush": "Boss Maratonu",
+    "move up": "Yukarı Git", "move down": "Aşağı Git", "move left": "Sola Git", "move right": "Sağa Git",
+    "forge": "Demirhane", "lime dye": "Fıstık Yeşili Boya", "back to menu": "Menüye Dön", "back to main menu": "Ana Menüye Dön",
+    "return to menu": "Menüye Dön", "quit to menu": "Menüye Dön", "quit to desktop": "Masaüstüne Çık",
+    "exit to desktop": "Masaüstüne Çık", "press any key": "Bir Tuşa Bas", "delete save": "Kaydı Sil", "overwrite": "Üzerine Yaz",
+    "key bindings": "Tuş Atamaları", "keybinds": "Tuş Atamaları", "mouse sensitivity": "Fare Hassasiyeti",
+    "screen shake": "Ekran Sarsıntısı", "gameplay": "Oynanış", "accessibility": "Erişilebilirlik",
+    "rename": "Yeniden Adlandır", "crafting": "Üretim", "new moon": "Yeni Ay", "full moon": "Dolunay",
+    "first quarter": "İlk Dördün", "third quarter": "Son Dördün", "last quarter": "Son Dördün",
+    "waxing crescent": "Büyüyen Hilal", "waning crescent": "Küçülen Hilal", "waxing gibbous": "Büyüyen Şişkin Ay",
+    "waning gibbous": "Küçülen Şişkin Ay",
 }  # fmt: skip
 _TERM = re.compile(r"(\s*)(.*?)((?:\.\.\.|…|[:!])*\s*)", re.S)
 _SENTENCE_END = re.compile(r"""[.!?…]+["'”’)\]]*(\s+)""")

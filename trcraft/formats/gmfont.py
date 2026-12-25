@@ -1,7 +1,8 @@
 """GameMaker yazı tiplerine eksik Türkçe harfleri ekler.
 
 Oyunun kendi harflerinden türetilir (i -> ı, g + kavis -> ğ …), böylece yazı tipinin havası bozulmaz.
-Harfleri eklenen yazı tipleri yeni bir doku sayfasına taşınır, eski dokulara dokunulmaz.
+PNG dokulu eski oyunlarda harfleri eklenen yazı tipleri yeni bir doku sayfasına taşınır, eski dokulara dokunulmaz.
+Doku gruplu (TGIN) ya da QOI dokulu oyunlarda yeni sayfa açılmaz: harfler hiçbir resmin kullanmadığı boş yere yazılır.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from dataclasses import dataclass, field
 from PIL import Image, ImageDraw
 
 from ..model import FormatError
+from . import gmqoi
 
 _PNG = b"\x89PNG\r\n\x1a\n"
 _PAGE = 2048
@@ -28,6 +30,7 @@ class Extension:
     edits: list[tuple[int, bytes]] = field(default_factory=list)
     pages: list[bytes] = field(default_factory=list)  # yeni doku sayfaları (PNG)
     replace: dict[str, str] = field(default_factory=dict)
+    blobs: dict[int, bytes] = field(default_factory=dict)  # yeniden yazılan doku sayfaları
 
 
 @dataclass
@@ -270,10 +273,17 @@ def extend(data: bytes, chunks: dict[str, tuple[int, int]], used: set[str]) -> E
         return [c for c, p in _PLAIN.items() if c in used and ord(c) not in has and ord(p[0]) in has]
 
     made: dict[int, dict[int, _Glyph]] = {}
-    if any(c in _LETTERS for f in fonts for c in lacking(f)) and "TGIN" not in chunks and "TXTR" in chunks:
+    if any(c in _LETTERS for f in fonts for c in lacking(f)) and "TXTR" in chunks:
+
+        def wanted(f: _Font) -> list[str]:
+            return [c for c in lacking(f) if c in _LETTERS]
+
         try:
-            made = _draw(data, chunks["TXTR"][0], fonts, lambda f: [c for c in lacking(f) if c in _LETTERS], out)
-        except (ValueError, struct.error, OSError):
+            if "TGIN" not in chunks and _png_pages(data, chunks["TXTR"][0]):
+                made = _draw(data, chunks["TXTR"][0], fonts, wanted, out)
+            else:
+                made = _fill(data, chunks, fonts, wanted, out)
+        except (FormatError, ValueError, struct.error, OSError, IndexError):
             out, made = Extension(), {}
     for i, f in enumerate(fonts):
         for c in lacking(f):
@@ -331,6 +341,67 @@ def _draw(
     return made
 
 
+def _png_pages(data: bytes, base: int) -> bool:
+    try:
+        _texture_entries(data, base)
+    except (ValueError, struct.error, IndexError):
+        return False
+    return True
+
+
+def _fill(
+    data: bytes, chunks: dict, fonts: list[_Font], lacking: Callable[[_Font], list[str]], out: Extension
+) -> dict[int, dict[int, _Glyph]]:
+    """Harfleri yazı tipinin kendi resmindeki boş satırlara, sığmazsa aynı doku grubundaki boş yere yazar."""
+    atlas = Atlas(data, chunks)
+    made: dict[int, dict[int, _Glyph]] = {}
+    for i, font in enumerate(fonts):
+        chars = lacking(font)
+        if not chars or sum(f.tpag == font.tpag for f in fonts) > 1:
+            continue
+        x, y, w, h, tx, ty, tw, th, _, _, page = struct.unpack_from("<11H", data, font.tpag)
+        if (tx, ty, tw, th) != (0, 0, w, h):
+            continue
+        image = atlas.image(page).crop((x, y, x + w, y + h))
+        maker = _Maker(font, image)
+        pieces = [p for p in map(maker.make, chars) if p]
+        if not pieces:
+            continue
+        top = max((g.y + g.h for g in font.glyphs.values()), default=0) + 2
+        spots = _shelve([img.size for img, _ in pieces], w, h - top)
+        if spots and image.crop((0, top, w, h)).getchannel("A").getbbox() is None:
+            for (img, g), (gx, gy) in zip(pieces, spots):
+                g.x, g.y = gx, top + gy
+                atlas.image(page).paste(img, (x + g.x, y + g.y))
+            atlas.changed.add(page)
+        else:
+            sheet = _append(image, pieces)
+            spot = sheet and atlas.place(atlas.group(page), *sheet.size)
+            if not spot:
+                continue
+            target, sx, sy = spot
+            atlas.image(target).paste(sheet, (sx, sy))
+            sw, sh = sheet.size
+            out.edits.append((font.tpag, struct.pack("<11H", sx, sy, sw, sh, 0, 0, sw, sh, sw, sh, target)))
+        made[i] = {g.char: g for _, g in pieces}
+        out.records.append((font.slot, _record(font, made[i])))
+    out.blobs = atlas.blobs()
+    return made
+
+
+def _shelve(sizes: list[tuple[int, int]], width: int, height: int) -> list[tuple[int, int]] | None:
+    """Parçaları 2 piksel arayla raf raf dizer; sığmazsa None."""
+    x, y, row, out = 2, 0, 0, []
+    for w, h in sizes:
+        if x + w + 2 > width:
+            x, y, row = 2, y + row + 2, 0
+        if x + w + 2 > width or y + h > height:
+            return None
+        out.append((x, y))
+        x, row = x + w + 2, max(row, h)
+    return out
+
+
 def _append(image: Image.Image, pieces: list[tuple[Image.Image, _Glyph]]) -> Image.Image | None:
     """Yeni harfleri yazı tipi resminin altına dizer, yerlerini kayıtlarına yazar."""
     if not pieces:
@@ -369,8 +440,10 @@ def _record(font: _Font, new: dict[int, _Glyph]) -> Callable[[int], bytes]:
     return at
 
 
-def textures(data: bytes, base: int, size: int, new: int, pages: list[bytes]) -> bytes:
-    """TXTR bölümünü `new` adresine göre yeniden kurar, sonuna `pages` dokularını ekler."""
+def textures(data: bytes, base: int, size: int, new: int, pages: list[bytes], blobs: dict[int, bytes] | None = None) -> bytes:
+    """TXTR bölümünü `new` adresine göre yeniden kurar; `blobs` sayfalarını değiştirir ya da sonuna `pages` ekler."""
+    if blobs:
+        return _replaced(data, base, size, new, blobs)
     if not pages:
         return _moved(data, base, size, new)
     entry, images = _texture_entries(data, base)
@@ -416,19 +489,217 @@ def _image_slots(data: bytes, base: int, size: int) -> list[int | None]:
     return slots
 
 
-def same_images(data: bytes, chunk: tuple[int, int], patched: bytes, new_chunk: tuple[int, int]) -> bool:
-    """Eski dokuların hepsi yamalı dosyada aynı resmi mi gösteriyor?"""
-    old, new = _image_slots(data, *chunk), _image_slots(patched, *new_chunk)
+def same_images(data: bytes, chunks: dict, patched: bytes, new_chunks: dict) -> bool:
+    """Eski dokuların hepsi yamalı dosyada aynı resmi mi gösteriyor?
+
+    Yeniden yazılmış bir sayfada, eski dosyada bir resmin kullandığı her piksel aynı olmalı.
+    """
+    (base, size), (new_base, new_size) = chunks["TXTR"], new_chunks["TXTR"]
+    old, new = _image_slots(data, base, size), _image_slots(patched, new_base, new_size)
     if len(new) < len(old):
         return False
-    for a, b in zip(old, new):
+    ends = _ends(data, base, size, old)
+    for page, (a, b) in enumerate(zip(old, new)):
         if (a is None) != (b is None):
             return False
-        if a is not None:
-            p, q = _u32s(data, a)[0], _u32s(patched, b)[0]
-            if data[p : p + 64] != patched[q : q + 64]:
+        if a is None:
+            continue
+        p, q = _u32s(data, a)[0], _u32s(patched, b)[0]
+        if data[p : ends[page]] == patched[q : q + ends[page] - p]:
+            continue
+        before, after = _open_page(data[p : ends[page]]), _open_page(patched[q : new_base + new_size])
+        if before.size != after.size:
+            return False
+        for x, y, w, h in _kept_rects(data, chunks).get(page, []):
+            box = (x, y, x + w, y + h)
+            if before.crop(box).tobytes() != after.crop(box).tobytes():
                 return False
     return True
+
+
+def _ends(data: bytes, base: int, size: int, slots: list[int | None]) -> dict[int, int]:
+    """Sayfa -> resminin (dolgusuyla) bittiği adres."""
+    starts = sorted((_u32s(data, at)[0], i) for i, at in enumerate(slots) if at is not None)
+    following = [p for p, _ in starts[1:]] + [base + size]
+    return {i: end for (_, i), end in zip(starts, following)}
+
+
+def _open_page(blob: bytes) -> Image.Image:
+    """Doku sayfası; kanallar dosyadaki sırasıyla (dördüncüsü saydamlık)."""
+    if blob[:8] == _PNG:
+        return Image.open(io.BytesIO(blob)).convert("RGBA")
+    width, height, pixels = gmqoi.decode(blob)
+    return Image.frombytes("RGBA", (width, height), bytes(pixels))
+
+
+def _blob_length(blob: bytes) -> int:
+    if blob[:8] != _PNG:
+        return gmqoi.length(blob)
+    at = 8
+    while at + 12 <= len(blob):
+        size, kind = struct.unpack_from(">I4s", blob, at)
+        at += 12 + size
+        if kind == b"IEND":
+            return at
+    raise FormatError("GameMaker doku resmi okunamadı")
+
+
+def _page_rects(data: bytes, chunks: dict) -> dict[int, list[tuple[int, int, int, int]]]:
+    """Sayfa -> üzerindeki resimlerin (x, y, en, boy) dikdörtgenleri (TPAG)."""
+    base = chunks["TPAG"][0]
+    rects: dict[int, list] = {}
+    for at in _u32s(data, base + 4, _u32s(data, base)[0]):
+        x, y, w, h, *_, page = struct.unpack_from("<11H", data, at)
+        rects.setdefault(page, []).append((x, y, w, h))
+    return rects
+
+
+def _kept_rects(data: bytes, chunks: dict) -> dict[int, list[tuple[int, int, int, int]]]:
+    """Aynen kalması gereken yerler. Yazı tipi resminde yalnız harfler: boş satırlarına yeni harf yazılır."""
+    rects = _page_rects(data, chunks)
+    try:
+        fonts = _fonts(data, chunks["FONT"][0]) if "FONT" in chunks else []
+    except (ValueError, struct.error):
+        return rects
+    for font in fonts:
+        x, y, w, h, *_, page = struct.unpack_from("<11H", data, font.tpag)
+        if (x, y, w, h) in rects.get(page, []):
+            rects[page].remove((x, y, w, h))
+            rects[page] += [(x + g.x, y + g.y, g.w, g.h) for g in font.glyphs.values()]
+    return rects
+
+
+class Atlas:
+    """Doku sayfalarında boş yer bulup çizim yapar; değişen sayfaları aynı biçimle yeniden yazar."""
+
+    def __init__(self, data: bytes, chunks: dict[str, tuple[int, int]]):
+        if not {"TPAG", "TXTR"} <= chunks.keys():
+            raise FormatError("GameMaker doku bölümleri yok")
+        self.data, self.chunks = data, chunks
+        self.slots = _image_slots(data, *chunks["TXTR"])
+        self.ends = _ends(data, *chunks["TXTR"], self.slots)
+        self.rects = _page_rects(data, chunks)
+        self.opened: dict[int, Image.Image] = {}
+        self.masks: dict[int, Image.Image] = {}
+        self.changed: set[int] = set()
+
+    def _blob(self, page: int) -> bytes:
+        if page >= len(self.slots) or self.slots[page] is None:
+            raise FormatError("GameMaker doku sayfası dosyada değil")
+        return self.data[_u32s(self.data, self.slots[page])[0] : self.ends[page]]
+
+    def image(self, page: int) -> Image.Image:
+        if page not in self.opened:
+            self.opened[page] = _open_page(self._blob(page))
+        return self.opened[page]
+
+    def group(self, page: int) -> list[int]:
+        """Sayfayla aynı doku grubundaki sayfalar (kendisi önde)."""
+        if "TGIN" not in self.chunks:
+            return [page]
+        base, size = self.chunks["TGIN"]
+        count = _u32s(self.data, base + 4)[0]
+        for entry in _u32s(self.data, base + 8, count):
+            # ad ve (yeni sürümlerde) klasör alanlarından sonraki ilk bölüm içi adres sayfa listesidir
+            at = next((p for p in _u32s(self.data, entry + 4, 5) if base <= p < base + size), None)
+            if at is None:
+                raise FormatError("GameMaker doku grupları okunamadı")
+            pages = _u32s(self.data, at + 4, _u32s(self.data, at)[0])
+            if page in pages:
+                return [page, *(p for p in pages if p != page)]
+        return [page]
+
+    def place(self, pages: list[int], width: int, height: int) -> tuple[int, int, int] | None:
+        """Hiçbir resmin kullanmadığı, saydam bir köşe ayırır: (sayfa, x, y). Alttan sağdan arar."""
+        for page in pages:
+            if page >= len(self.slots) or self.slots[page] is None:
+                continue
+            image = self.image(page)
+            if page not in self.masks:
+                mask = Image.new("L", image.size, 0)
+                draw = ImageDraw.Draw(mask)
+                for x, y, w, h in self.rects.get(page, []):
+                    draw.rectangle((x - 2, y - 2, x + w + 1, y + h + 1), fill=255)
+                self.masks[page] = mask
+            mask = self.masks[page]
+            for y in range(image.height - height - 2, 1, -4):
+                for x in range(image.width - width - 2, 1, -4):
+                    box = (x - 2, y - 2, x + width + 2, y + height + 2)
+                    if mask.crop(box).getbbox() is None and image.crop(box).getchannel("A").getbbox() is None:
+                        ImageDraw.Draw(mask).rectangle((box[0], box[1], box[2] - 1, box[3] - 1), fill=255)
+                        self.changed.add(page)
+                        return page, x, y
+        return None
+
+    def blobs(self) -> dict[int, bytes]:
+        out = {}
+        base = self.chunks["TXTR"][0]
+        entries = _u32s(self.data, base + 4, len(self.slots))
+        long = bool(self.changed) and _entry_length(entries, self.slots) >= 16  # yeni sürümler resmin boyunu da tutar
+        for page in sorted(self.changed):
+            if long and _u32s(self.data, entries[page] + 8)[0] != _blob_length(self._blob(page)):
+                raise FormatError("Bu GameMaker sürümünün doku düzeni desteklenmiyor")
+            old, image = self._blob(page), self.opened[page]
+            if old[:8] == _PNG:
+                buffer = io.BytesIO()
+                image.save(buffer, "PNG")
+                new = buffer.getvalue()
+            else:
+                new = gmqoi.encode(*image.size, image.tobytes(), old)
+            if _open_page(new).tobytes() != image.tobytes():
+                raise FormatError("GameMaker doku resmi yazılamadı")
+            out[page] = new
+        return out
+
+
+def _entry_length(entries: tuple[int, ...], slots: list[int | None]) -> int:
+    return entries[1] - entries[0] if len(entries) > 1 else slots[0] - entries[0] + 4
+
+
+def _replaced(data: bytes, base: int, size: int, new: int, blobs: dict[int, bytes]) -> bytes:
+    """Verilen sayfaların resmini değiştirir, ötekileri aynen taşır."""
+    slots = _image_slots(data, base, size)
+    ends = _ends(data, base, size, slots)
+    entries = _u32s(data, base + 4, len(slots))
+    long = _entry_length(entries, slots) >= 16
+    order = sorted(ends, key=lambda i: _u32s(data, slots[i])[0])
+    body = bytearray(data[base : _u32s(data, slots[order[0]])[0]])
+    struct.pack_into(f"<{len(slots)}I", body, 4, *(e + new - base for e in entries))
+    for page in order:
+        start = _u32s(data, slots[page])[0]
+        body += b"\0" * (-(new + len(body)) % 128)
+        struct.pack_into("<I", body, slots[page] - base, new + len(body))
+        if page not in blobs:
+            body += data[start : ends[page]]
+            continue
+        if long:
+            struct.pack_into("<I", body, entries[page] + 8 - base, len(blobs[page]))
+        body += blobs[page]
+        body += b"\0" * (-(new + len(body)) % 128)
+    body += b"\0" * (-(len(body) - size) % 128)  # sonraki bölümün hizası bozulmasın
+    return bytes(body)
+
+
+def swap(data: bytes, chunks: dict[str, tuple[int, int]], blobs: dict[int, bytes]) -> bytes:
+    """Yalnız doku sayfalarını değiştirilmiş dosya; TXTR'den sonraki ses bölümü kaydırılır."""
+    start, size = chunks["TXTR"]
+    order = list(chunks)
+    after = order[order.index("TXTR") + 1 :]
+    if not set(after) <= {"AUDO"}:
+        raise FormatError("Bu GameMaker sürümünün dosya düzeni desteklenmiyor")
+    out = bytearray(data[:start])
+    out += _replaced(data, start, size, start, blobs)
+    struct.pack_into("<I", out, start - 4, len(out) - start)
+    for name in after:
+        at, length = chunks[name]
+        out += name.encode() + data[at - 4 : at]
+        new = len(out)
+        body = bytearray(data[at : at + length])
+        count = _u32s(data, at)[0]
+        struct.pack_into(f"<{count}I", body, 4, *(p + new - at for p in _u32s(data, at + 4, count)))
+        out += body
+    struct.pack_into("<I", out, 4, len(out) - 8)
+    return bytes(out)
 
 
 def _moved(data: bytes, base: int, size: int, new: int) -> bytes:

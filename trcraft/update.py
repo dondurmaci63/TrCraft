@@ -17,7 +17,6 @@ import sys
 import threading
 import time
 import urllib.error
-import urllib.request
 import zipfile
 import zlib
 from collections.abc import Callable, Iterable
@@ -26,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import __version__
-from .fetch import LANES, Broken, NoRange, Offline, Refused, Stopped, fetch, sha_of, span
+from .fetch import LANES, Broken, NoRange, Offline, Refused, Stopped, fetch, read, sha_of, span
 
 API = "https://api.github.com/repos/dondurmaci63/TrCraft/releases/latest"
 ZIP, EXE, INTERNAL = "TrCraft.zip", "TrCraft.exe", "_internal"
@@ -61,20 +60,15 @@ def _number(version: str) -> tuple[int, ...] | None:
     return tuple(map(int, m.groups())) if m else None
 
 
-def _open(url: str):
-    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "TrCraft"}), timeout=30)
-
-
 def newer(current: str = __version__) -> Release | None:
     """Yayındaki sürüm bundan yeniyse onu döndürür."""
     try:
-        with _open(API) as r:
-            body = json.load(r)
+        body = json.loads(read(API))
     except urllib.error.HTTPError as e:
         if e.code == 404:  # henüz yayın yok
             return None
         raise UpdateError(_OFFLINE) from e
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError, http.client.HTTPException) as e:
         raise UpdateError(_OFFLINE) from e
     latest, mine = _number(body.get("tag_name") or ""), _number(current)
     if latest is None or mine is None or latest <= mine:
@@ -145,12 +139,8 @@ def _changed_only(release: Release, exe: Path, folder: Path, progress: Callable[
                 raise Stopped
         return done
 
-    def read_list() -> bytes:
-        with _open(url) as r:
-            return r.read()
-
     try:
-        raw = finished([pool.submit(read_list)]).pop().result()
+        raw = finished([pool.submit(read, url)]).pop().result()
         if hashlib.sha256(raw).hexdigest() != sha:
             return False
         wanted: dict[str, str] = json.loads(raw)

@@ -237,28 +237,38 @@ def _skipped(parts: tuple[str, ...]) -> bool:
     return "tl" in low[:-1] or "renpy" in low[:-1] or bool(low and low[-1].startswith(_OWN))
 
 
+def rpa_index(f) -> tuple[dict, int]:
+    """Açık .rpa dosyasının dizini ve anahtarı."""
+    head = f.readline(64).split()
+    try:
+        if head[0] == b"RPA-3.0":
+            offset, key = int(head[1], 16), int(head[2], 16)
+        elif head[0] == b"RPA-2.0":
+            offset, key = int(head[1], 16), 0
+        else:
+            raise FormatError("Tanınmayan .rpa arşivi (şifreli ya da özel biçim)")
+        f.seek(offset)
+        packed = f.read(_MAX_INDEX + 1)
+        index = _IndexUnpickler(io.BytesIO(_inflate(packed, _MAX_PICKLE)), encoding="latin-1").load()
+        if not isinstance(index, dict):
+            raise FormatError(".rpa dizini okunamadı")
+    except FormatError:
+        raise
+    except Exception as e:
+        raise FormatError(".rpa dizini okunamadı") from e
+    return index, key
+
+
 def _rpa_texts(path: Path) -> list[str]:
     with path.open("rb") as f:
-        head = f.readline(64).split()
+        index, key = rpa_index(f)
+        scripts: dict[str, dict[str, list]] = {}
         try:
-            if head[0] == b"RPA-3.0":
-                offset, key = int(head[1], 16), int(head[2], 16)
-            elif head[0] == b"RPA-2.0":
-                offset, key = int(head[1], 16), 0
-            else:
-                raise FormatError("Tanınmayan .rpa arşivi (şifreli ya da özel biçim)")
-            f.seek(offset)
-            packed = f.read(_MAX_INDEX + 1)
-            index = _IndexUnpickler(io.BytesIO(_inflate(packed, _MAX_PICKLE)), encoding="latin-1").load()
-
-            scripts: dict[str, dict[str, list]] = {}
             for name, chunks in index.items():
                 p = PurePosixPath(str(name).replace("\\", "/"))
                 ext = p.suffix.lower()
                 if ext in (".rpy", ".rpyc") and not _skipped(("game", *p.parts)):
                     scripts.setdefault(str(p.with_suffix("")), {})[ext] = chunks
-        except FormatError:
-            raise
         except Exception as e:
             raise FormatError(".rpa dizini okunamadı") from e
 
@@ -270,7 +280,7 @@ def _rpa_texts(path: Path) -> list[str]:
                 if ext not in scripts[stem]:
                     continue
                 try:
-                    data = _entry(f, scripts[stem][ext], key)
+                    data = rpa_entry(f, scripts[stem][ext], key)
                     found += _rpyc_texts(data) if ext == ".rpyc" else _rpy_texts(data)
                     read += 1
                     break
@@ -283,7 +293,7 @@ def _rpa_texts(path: Path) -> list[str]:
     return found
 
 
-def _entry(f, chunks: list, key: int) -> bytes:
+def rpa_entry(f, chunks: list, key: int) -> bytes:
     out = bytearray()
     try:
         for chunk in chunks:

@@ -432,7 +432,7 @@ def intact(data: bytes, patched: bytes, tr: dict[str, str]) -> bool:
                     return False
             elif a != b or old.raw(a + 4) != new.raw(b + 4):
                 return False
-        if "TXTR" in new.chunks and not gmfont.same_images(data, old.chunks["TXTR"], patched, new.chunks["TXTR"]):
+        if "TXTR" in new.chunks and not gmfont.same_images(data, old.chunks, patched, new.chunks):
             return False
         if "FONT" in new.chunks:
             gmfont.check(data, old.chunks["FONT"][0], patched, new.chunks["FONT"][0])
@@ -479,7 +479,7 @@ def _apply(f: _File, tr: dict[str, str]) -> bytes:
         out += name.encode() + b"\0\0\0\0"
         new = len(out)
         if name == "TXTR":
-            out += gmfont.textures(data, at, size, new, fonts.pages)
+            out += gmfont.textures(data, at, size, new, fonts.pages, fonts.blobs)
         else:
             body = bytearray(data[at : at + size])
             count = f.u32(at)
