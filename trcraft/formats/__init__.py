@@ -100,7 +100,12 @@ def build(rel: str, target: Path, original: Path, tr: dict[str, str]) -> bytes:
     data = original.read_bytes()
     if hasattr(module, "extract_path"):
         patched = module.apply_path(target, tr, data)
-        same = _matches(extract(rel, target, original), module.extract_path(target, patched), tr)
+        before = extract(rel, target, original)
+        if hasattr(module, "reread"):
+            after = module.reread(target, patched, {u.id for u in before})
+        else:
+            after = module.extract_path(target, patched)
+        same = _matches(before, after, tr)
     else:
         patched = module.apply(data, rel, tr)
         if hasattr(module, "intact"):

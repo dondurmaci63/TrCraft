@@ -11,6 +11,7 @@ from UnityPy.helpers.TypeTreeHelper import write_typetree
 from UnityPy.helpers.TypeTreeNode import TypeTreeNode
 from UnityPy.streams import EndianBinaryWriter
 
+from trcraft import formats
 from trcraft.formats import plain, unity
 from trcraft.model import FormatError
 
@@ -354,5 +355,96 @@ def test_script_is_read_once_per_class(tmp_path, monkeypatch):
     seen = {}
     with unity._opened(None, str(path)) as (_env, _main, files):
         objects = list(files[0].objects.values())
-        assert [unity._class_name(o, seen) for o in objects * 2] == ["PlayerStats", "LanguageSourceAsset"] * 2
+        assert [unity._script(o, seen) for o in objects * 2] == [(False, None), (True, None)] * 2
     assert len(seen) == 2
+
+
+OWN = {**HEAD, "Items": [{"Id": str, "Texts": [str]}], "Languages": [int], "fallback": int}
+ENGLISH, FRENCH, GERMAN, SPANISH, RUSSIAN = 10, 14, 15, 34, 30
+
+
+def own(rows, languages=(ENGLISH, GERMAN, FRENCH, SPANISH, RUSSIAN)):
+    items = [{"Id": f"t{i}", "Texts": list(row)} for i, row in enumerate(rows)]
+    value = {"m_Name": "db", "Items": items, "Languages": list(languages), "fallback": 10}
+    return serialized([(1, 114, OWN, value)])
+
+
+def raw_objects(data):
+    return {o.path_id: bytes(o.get_raw_data()) for o in UnityPy.load(data).objects}
+
+
+ROWS = [
+    ("Where is the money?", "Wo ist das Geld?", "Où est l'argent ?", "¿Dónde está el dinero?", "Где деньги?"),
+    ("Buck", "Buck", "Buck", "Buck", "Бак"),
+    ("", "", "", "", ""),
+    ("You are fired", "Du bist gefeuert", "Tu es viré", "Estás despedido", "Ты уволен"),
+]
+
+
+def test_own_language_table_changes_only_english():
+    data = own(ROWS)
+    found = units(data)
+    assert {k: v for k, v in found.items() if v} == {"1/0": "Where is the money?", "1/3": "You are fired"}
+    assert unity.apply(data, "x", {}) == data
+    out = unity.apply(data, "x", {"1/3": TR})
+    assert raw_objects(out) == raw_objects(own([*ROWS[:3], (TR, *ROWS[3][1:])]))
+
+
+def test_own_language_table_column_follows_language_list():
+    data = own([row[1::-1] for row in ROWS], (GERMAN, ENGLISH))
+    assert units(data)["1/0"] == "Where is the money?"
+
+
+@pytest.mark.parametrize("languages", [
+    (GERMAN, ENGLISH, FRENCH, SPANISH, RUSSIAN),  # numaralar oyuna özel: İngilizce denen sütun Almanca
+    (0, 1, 2, 3, 4), (ENGLISH, ENGLISH, FRENCH, SPANISH, RUSSIAN), (ENGLISH, GERMAN, FRENCH, SPANISH, 99),
+    (ENGLISH,), (),
+])  # fmt: skip
+def test_own_language_table_is_left_alone_when_unsure(languages):
+    assert units(own(ROWS, languages)) == {}
+
+
+def test_own_table_filled_with_english_is_still_translated():
+    data = own([("Where is the money?",) * 5, ("You are fired",) * 5])
+    assert list(units(data).values()) == ["Where is the money?", "You are fired"]
+
+
+def test_table_with_language_named_columns():
+    spec = {**HEAD, "rows": [{"key": str, "English": str, "German": str}]}
+    value = {"m_Name": "db", "rows": [{"key": "a", "English": "Exit", "German": "Ende"}]}
+    data = serialized([(1, 114, spec, value)])
+    assert units(data) == {"1/0": "Exit"}
+    value["rows"][0]["English"] = TR
+    out = unity.apply(data, "x", {"1/0": TR})
+    assert raw_objects(out) == raw_objects(serialized([(1, 114, spec, value)]))
+    plain_list = {**HEAD, "rows": [{"key": str, "text": str}]}
+    value = {"m_Name": "db", "rows": [{"key": "a", "text": "Exit"}]}
+    assert units(serialized([(1, 114, plain_list, value)])) == {}
+
+
+def test_generated_layout_is_repaired():
+    make = lambda *n: TypeTreeNode.from_list([TypeTreeNode(lv, t, nm, 0, 0, m_MetaFlag=0) for lv, t, nm in n])
+    array = lambda lv, t: [(lv, "Array", "Array"), (lv + 1, "int", "size"), (lv + 1, t, "data")]
+    node = unity._repaired(make(
+        (0, "Db", "Base"), (1, "UInt8", "m_Enabled"),
+        (1, "string", "Name"), *array(2, "char"),
+        (1, "string", "Texts"), *array(2, "string"), *array(4, "char"),
+        (1, "Row", "row"), (2, "UInt8", "m_Enabled"),
+    ))  # fmt: skip
+    enabled, name, texts, row = node.m_Children
+    assert enabled.m_MetaFlag == 0x4000 and row.m_Children[0].m_MetaFlag == 0
+    assert (name.m_Type, texts.m_Type) == ("string", "vector")
+    raw = struct.pack("<B3xi4sii4sB", 1, 2, b"ab", 1, 1, b"c", 7)
+    from UnityPy.helpers.TypeTreeHelper import read_typetree
+    from UnityPy.streams import EndianBinaryReader
+    tree = read_typetree(node, EndianBinaryReader(raw, endian="<"), byte_size=len(raw))
+    assert (tree["Name"], tree["Texts"], tree["row"]) == ("ab", ["c"], {"m_Enabled": 7})
+
+
+def test_translated_own_table_passes_the_check(tmp_path):
+    path = tmp_path / "resources.assets"
+    path.write_bytes(own([*ROWS, ("A cab", "Taxi", "Taxi", "Taxi", "Такси")]))
+    tr = {"1/0": "Para nerede?", "1/3": "Kovuldun", "1/4": "Taxi"}  # İngilizce kelime kalmadı, biri ötekilerle aynı
+    out = formats.build("resources.assets", path, path, tr)
+    assert {u.id: u.text for u in unity.reread(path, out, set(tr))} == tr
+    assert path.read_bytes() != out
