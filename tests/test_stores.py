@@ -32,6 +32,7 @@ def pc(tmp_path, monkeypatch):
     monkeypatch.setattr(stores, "_drives", lambda: [disk])
     monkeypatch.setenv("ProgramData", str(tmp_path / "pd"))
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "ld"))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "ad"))
     return keys, disk
 
 
@@ -211,3 +212,76 @@ def test_manually_added_games_keep_name_and_folder(tmp_path):
     assert games == [stores.Game("NFSHeat", heat, "EA"), stores.Game("Forza", forza, "Xbox"), stores.Game("Benim", own, "Elle eklendi")]
     assert stores.owner(listed, forza) == listed[1]
     assert stores.owner(listed, heat.parent) is None
+
+
+# --- mağazasız oyunlar ---
+
+
+def program(keys, i: str, name: str, root="HKEY_LOCAL_MACHINE", base=NODE, **values) -> None:
+    keys[root, rf"{base}\{UNINSTALL}\{i}"] = {"DisplayName": name, **values}
+
+
+@pytest.mark.parametrize(
+    "sign",
+    ["UnityPlayer.dll", "Oyun_Data/globalgamemanagers", "data.win", "www/data/System.json", "data/System.json",
+     "Oyun.pck", "Game.rgss3a", "bin/steam_api64.dll"],
+)  # fmt: skip
+def test_installed_program_with_game_engine_is_listed(pc, sign):
+    keys, disk = pc
+    program(keys, "x", "Güzel Oyun", InstallLocation=f'"{folder(disk / "Program Files/x", sign)}"')
+    assert found() == [("Güzel Oyun", "Diğer")]
+    assert stores.installed_games(others=False) == []
+
+
+def test_renpy_and_unreal_programs(pc):
+    keys, disk = pc
+    program(keys, "a", "A", InstallLocation=str(folder(disk / "a", "renpy/x", "game/x")))
+    program(keys, "b", "B", "HKEY_CURRENT_USER", "Software", InstallLocation=str(folder(disk / "b", "Engine/x", "B/Content/Paks/x")))
+    assert found() == [("A", "Diğer"), ("B", "Diğer")]
+
+
+def test_program_without_folder_is_found_by_its_icon(pc):
+    keys, disk = pc
+    game = folder(disk / "x", "data.win", "oyun.exe")
+    program(keys, "x", "Simge", DisplayIcon=f'"{game / "oyun.exe"}",0')
+    assert [g.path for g in stores.installed_games()] == [game]
+
+
+def test_ordinary_programs_and_broad_folders_are_not_games(pc):
+    keys, disk = pc
+    program(keys, "a", "Tarayıcı", InstallLocation=str(folder(disk / "Program Files/t", "t.exe", "resources.pak")))
+    folder(disk / "Program Files/oyun", "UnityPlayer.dll")
+    program(keys, "b", "Geniş", InstallLocation=str(disk / "Program Files"))
+    program(keys, "c", "Epic Games Launcher", InstallLocation=str(folder(disk / "e", "Launcher/Engine/x", "Launcher/P/Content/Paks/x")))
+    program(keys, "d", "Göreli", InstallLocation="oyun")
+    program(keys, "e", "Bozuk", InstallLocation=str(disk / "yok"), DisplayIcon="")
+    assert found() == []
+
+
+def test_store_games_are_not_repeated_as_other(pc):
+    keys, disk = pc
+    game = folder(steam(keys, disk, "Titan", "Titan"), "UnityPlayer.dll", "alt/data.win")
+    program(keys, "a", "Titan Kaydı", InstallLocation=str(game) + os.sep)
+    program(keys, "b", "Alt", InstallLocation=str(game / "alt"))
+    program(keys, "c", "Üst", InstallLocation=str(game.parent))
+    assert found() == [("Titan", "Steam")]
+
+
+def test_games_folder_and_itch(pc, tmp_path):
+    keys, disk = pc
+    folder(disk / "Oyunlar/Tek", "UnityPlayer.dll")
+    folder(disk / "Oyunlar/Paket/İç", "data.win")
+    folder(disk / "Oyunlar/Seri/Bir", "data.win")
+    folder(disk / "Oyunlar/Seri/İki", "data.win")
+    folder(disk / "Oyunlar/belgeler", "not.txt")
+    folder(tmp_path / "ad/itch/apps/minik", "minik.pck")
+    program(keys, "x", "Kayıtlı Ad", InstallLocation=str(folder(disk / "Games/k", "data.win")))
+    program(keys, "y", "Kütüphane", InstallLocation=str(disk / "Oyunlar"))
+    assert sorted(found()) == sorted((n, "Diğer") for n in ["Bir", "Kayıtlı Ad", "minik", "Paket", "Tek", "İki"])
+
+
+def test_broken_program_list_keeps_store_games(pc, monkeypatch):
+    keys, disk = pc
+    steam(keys, disk, "Titan", "Titan")
+    monkeypatch.setattr(stores, "_programs", lambda: 1 / 0)
+    assert found() == [("Titan", "Steam")]

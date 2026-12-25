@@ -502,3 +502,60 @@ def test_locked_store_game_is_explained(bench):
 def test_welcome_counts_games_by_store(bench):
     bench.open()
     assert bench.app._summary() == "2 oyun buldum: Steam 2"
+
+
+# --- Oyunları Tara ---
+
+
+def rescan(b, games) -> None:
+    b.patch.setattr(stores, "installed_games", lambda others=True: list(games))
+    b.app.rescan_button.invoke()
+    assert "Taranıyor" in b.app.rescan_button.cget("text")
+    b.until(lambda: not b.app.scanning)
+
+
+def test_rescan_adds_new_games(bench, tmp_path):
+    bench.open()
+    new = stores.Game("Yeni Oyun", tmp_path / "yeni", "Diğer")
+    rescan(bench, [*bench.app.games, new])
+    assert "Yeni Oyun" in bench.status and "1 yeni oyun" in bench.app.rescan_button.cget("text")
+    assert bench.app._rows[str(new.path)].cget("text_color") == ui.GREEN
+    rescan(bench, bench.app.games)
+    assert "Yeni oyun yok" in bench.status
+    assert bench.app._rows[str(new.path)].cget("text_color") == ui.TEXT
+
+
+def test_rescan_keeps_the_open_game_and_its_screen(bench, tmp_path):
+    bench.open()
+    bench.select()
+    before = bench.status
+    rescan(bench, [stores.Game("Yeni", tmp_path / "yeni", "Epic")])  # açık oyun artık mağazada görünmüyor
+    assert bench.status == before and bench.app.found and bench.app.primary.winfo_manager()
+    assert [g.name for g in bench.app.games] == ["Yeni", "Deneme"]
+    assert bench.app._rows[str(bench.dir)].cget("fg_color") == ui.HOVER
+    bench.translate()
+    assert bench.app.backup.is_patched
+
+
+def test_rescan_keeps_manual_folders_and_reports_failure(bench, tmp_path):
+    bench.open()
+    manual = tmp_path / "elle"
+    manual.mkdir()
+    bench.app.settings.folders.append(str(manual))
+    rescan(bench, [])
+    assert [g.store for g in bench.app.games] == ["Elle eklendi"]
+    bench.patch.setattr(stores, "installed_games", lambda others=True: 1 / 0)
+    bench.app.rescan_button.invoke()
+    bench.until(lambda: not bench.app.scanning)
+    assert "Tarayamadım" in bench.app.rescan_button.cget("text") and len(bench.app.games) == 1
+
+
+def test_start_looks_for_other_games_quietly(bench, tmp_path):
+    found = [stores.Game("Mağaza", tmp_path / "m", "Steam")]
+    other = stores.Game("Bağımsız", tmp_path / "b", "Diğer")
+    bench.patch.setattr(stores, "installed_games", lambda others=True: found + [other] * others)
+    bench.app = steady(lambda: ui.App(bench.data))
+    bench.app.report_callback_exception, bench.errors = bench._fail, []
+    bench.until(lambda: not bench.app.scanning)
+    assert bench.app.games == [*found, other] and "Diğer 1" in bench.status
+    assert bench.app.rescan_button.cget("text") == ui.RESCAN

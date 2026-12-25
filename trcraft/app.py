@@ -27,6 +27,7 @@ from .translate import Cancelled, TranslateError, Translator, deepl_usage
 KEY_URL = "https://www.deepl.com/your-account/keys"
 MODEL_URL = "https://huggingface.co/quickmt/quickmt-en-tr"
 ICON = Path(__file__).with_name("simge.ico")
+RESCAN = "↻  Oyunları Tara"
 MAX_ROWS = 2000  # düzeltme listesinde bir kerede görünen satır
 SERVICES = {"deepl": "DeepL", "google": "Google", "local": "Yerel (internetsiz)"}
 _SAVED = ("service", "deepl_key", "simple_letters", "auto_simple", "folders", "shortcut_asked")
@@ -127,6 +128,9 @@ class App(ctk.CTk):
         self._latest: Callable[[], None] = lambda: None  # son ilerleme çizimi
         self._drawing = False  # çizim sırada bekliyor
         self._rows: dict[str, ctk.CTkButton] = {}
+        self._new: set[str] = set()  # son taramada bulunanlar, listede yeşil
+        self.scanning = False
+        self._quiet = False
 
         self.title("TrCraft")
         if sys.platform == "win32":
@@ -142,11 +146,12 @@ class App(ctk.CTk):
         self.main.grid_rowconfigure(5, weight=1)
         self._build_main()
 
-        installed = stores.installed_games() if games is None else games
-        self.games = stores.with_manual(installed, [Path(p) for p in self.settings.folders if os.path.isdir(p)])
+        self.games = self._with_manual(stores.installed_games(others=False) if games is None else games)
         self._list_games()
         self._welcome()
         self._after_update(note)
+        if games is None:
+            self._rescan(quiet=True)  # mağazasız oyunlar pencereyi bekletmeden gelsin
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.after(50, self._pump)
 
@@ -168,13 +173,15 @@ class App(ctk.CTk):
         self.list.grid(row=2, column=0, sticky="nsew", padx=6)
         self.list.grid_columnconfigure(0, weight=1)
         quiet = {"fg_color": "transparent", "hover_color": HOVER, "text_color": DIM, "anchor": "w", "height": 36, "font": (FONT, 13)}
-        ctk.CTkButton(side, text="+  Oyun klasörü ekle", command=self._add_folder, **quiet).grid(row=3, column=0, sticky="ew", padx=12)
+        ctk.CTkButton(side, text="+  Oyun klasörü ekle", command=self._add_folder, **quiet).grid(row=4, column=0, sticky="ew", padx=12)
+        self.rescan_button = ctk.CTkButton(side, text=RESCAN, command=self._rescan, **quiet)
+        self.rescan_button.grid(row=3, column=0, sticky="ew", padx=12)
         ctk.CTkButton(side, text="Ayarlar", command=self._open_settings, **quiet).grid(
-            row=5, column=0, sticky="ew", padx=12, pady=(0, 14)
+            row=6, column=0, sticky="ew", padx=12, pady=(0, 14)
         )
         self.update_button = ctk.CTkButton(side, text="Güncelle", command=self._update, **quiet)
         if update.installed_exe():
-            self.update_button.grid(row=4, column=0, sticky="ew", padx=12)
+            self.update_button.grid(row=5, column=0, sticky="ew", padx=12)
 
     def _build_main(self) -> None:
         m = self.main
@@ -302,12 +309,60 @@ class App(ctk.CTk):
         for i, g in enumerate(self.games):
             label = g.name if len(g.name) <= 28 else g.name[:27] + "…"
             b = ctk.CTkButton(
-                self.list, text=label, anchor="w", height=38, corner_radius=8, font=(FONT, 14), text_color=TEXT,
-                fg_color=HOVER if g == self.game else "transparent", hover_color=HOVER, command=lambda g=g: self.select(g),
+                self.list, text=label, anchor="w", height=38, corner_radius=8, font=(FONT, 14),
+                text_color=GREEN if str(g.path) in self._new else TEXT,
+                fg_color=HOVER if self.game and g.path == self.game.path else "transparent", hover_color=HOVER, command=lambda g=g: self.select(g),
             )  # fmt: skip
             b.grid(row=i, column=0, sticky="ew", pady=1)
             self._rows[str(g.path)] = b
         self._filter_games()
+
+    def _with_manual(self, games: list[stores.Game]) -> list[stores.Game]:
+        return stores.with_manual(games, [Path(p) for p in self.settings.folders if os.path.isdir(p)])
+
+    def _rescan(self, quiet: bool = False) -> None:
+        """Oyunları yeniden arar. Oyun dosyalarına dokunmaz, o yüzden çeviri sürerken de çalışabilir."""
+        self._quiet = quiet
+        if not quiet:
+            self.rescan_button.configure(text="Taranıyor…")
+        if self.scanning:  # açılıştaki sessiz tarama sürüyor: sonucu bu kez söylenecek
+            return
+        self.scanning = True
+
+        def work() -> Callable[[], None]:
+            games = stores.installed_games()
+            return lambda: self._rescanned(games)
+
+        self._run(work, lambda _msg: self._rescan_note("Tarayamadım, tekrar dene"))
+
+    def _rescan_note(self, text: str) -> None:
+        """Sonucu düğmenin üstünde söyler; sağdaki seçili oyunun ekranı bozulmaz."""
+        self.scanning = False
+        if self._quiet:
+            return
+        self.rescan_button.configure(text=text)
+        self.after(6000, lambda: None if self.scanning else self.rescan_button.configure(text=RESCAN))
+
+    def _rescanned(self, installed: list[stores.Game]) -> None:
+        games = self._with_manual(installed)
+        if self.game and not stores.owner(games, self.game.path):
+            games.append(self.game)  # açık olan oyun, işi sürerken listeden düşmesin
+        new = [g for g in games if not stores.owner(self.games, g.path)]
+        before = self.games, self._new
+        self.games, self._new = games, set() if self._quiet else {str(g.path) for g in new}
+        if before != (self.games, self._new):
+            self._list_games()
+        self._rescan_note(f"{len(new)} yeni oyun buldum" if new else "Yeni oyun yok")
+        if self.game or self.busy:
+            return
+        if self._quiet:
+            if new and self.status.cget("text_color") == DIM:  # güncelleme sonucu yazıyorsa silinmesin
+                self._welcome()
+        elif new:
+            names = ", ".join(g.name for g in new[:5]) + (f" ve {len(new) - 5} oyun daha" if len(new) > 5 else "")
+            self._show(f"Yeni bulduklarım: {names}\nSoldan oyununu seç.", GREEN)
+        elif games:
+            self._show(f"Yeni oyun yok. {self._summary()}\nListede olmayan oyunun klasörünü soldan ekleyebilirsin.")
 
     def _add_folder(self) -> None:
         if self.busy:

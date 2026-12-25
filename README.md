@@ -5,7 +5,7 @@ yedekler, çevirir ve oyuna ekler. **Orijinale Döndür** düğmesi her şeyi es
 
 ## Kullanım
 
-1. [TrCraft.zip](https://github.com/dondurmaci63/TrCraft/releases/latest/download/TrCraft.zip) dosyasını indir, bir klasöre çıkar (**Tümünü ayıkla**) ve içindeki `TrCraft.exe` dosyasını aç; yanındaki `_internal` klasörü onunla kalmalı. Steam, Epic Games, GOG, Amazon Games, EA, Ubisoft ve Xbox oyunların solda kendiliğinden listelenir; listede olmayan için **Oyun klasörü ekle**.
+1. [TrCraft.zip](https://github.com/dondurmaci63/TrCraft/releases/latest/download/TrCraft.zip) dosyasını indir, bir klasöre çıkar (**Tümünü ayıkla**) ve içindeki `TrCraft.exe` dosyasını aç; yanındaki `_internal` klasörü onunla kalmalı. Steam, Epic Games, GOG, Amazon Games, EA, Ubisoft ve Xbox oyunların solda kendiliğinden listelenir, mağazasız kurduklarını da arar. Uygulama açıkken yeni oyun kurarsan **Oyunları Tara**; yine çıkmayan için **Oyun klasörü ekle**.
 2. **Ayarlar**'dan çeviriyi kimin yapacağını seç: **DeepL** (en doğal Türkçe, ücretsiz anahtar ister), **Google** (anahtarsız; DeepL anahtarını da yazarsan Google takılınca kalanları DeepL çevirir) ya da **Yerel** (modeli bir kez iner, sonra internetsiz çalışır).
 3. Oyunu seç, **Türkçe Yap**'a bas. Oyunun dili İngilizce kalmalı, Türkçe onun yerine geçer.
 4. Beğenmediğin bir çeviri olursa **Çevirileri düzelt**'e bas, Türkçesini değiştir ve **Oyuna uygula** de.

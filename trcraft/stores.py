@@ -1,4 +1,4 @@
-"""Mağazalardan kurulmuş oyunları bulur. Yalnızca okur; mağazaların hiçbir dosyasına ve kaydına yazmaz."""
+"""Bilgisayarda kurulu oyunları bulur. Yalnızca okur; mağazaların hiçbir dosyasına ve kaydına yazmaz."""
 
 from __future__ import annotations
 
@@ -213,6 +213,91 @@ def xbox_games(drives: list[Path]) -> list[Game]:
     return games
 
 
+# --- mağazasız kurulan oyunlar ---
+
+_LIBRARIES = ("Games", "Oyunlar", "Oyun", "Game")  # elle kurulan oyunların diskte durduğu klasörler
+_NOT_GAMES = re.compile(r"\b(launcher|editor|sdk|redistributable)\b", re.I)
+_SIGNS = {
+    "unityplayer.dll", "data.win", "steam_api.dll", "steam_api64.dll", "rpg_rt.ldb", "game.rgssad", "game.rgss2a", "game.rgss3a",
+}  # fmt: skip
+
+
+def _is_game(folder: Path) -> bool:
+    """Bilinen bir oyun motorunun izi var mı? Yalnız dosya adlarına bakar, hiçbir dosyayı açmaz."""
+    try:
+        real = os.listdir(folder)
+    except OSError:
+        return False
+    names = {n.lower() for n in real}
+    if names & _SIGNS or {"renpy", "game"} <= names or any(n.endswith(".pck") for n in names):
+        return True
+    if any(os.path.isfile(folder / d / "System.json") for d in ("data", "www/data")):  # RPG Maker
+        return True
+    if any(n.endswith("_Data") and _unity_data(folder / n) for n in real):
+        return True
+    return "engine" in names and any(os.path.isdir(p / "Content" / "Paks") for p in _folders(folder))  # Unreal
+
+
+def _unity_data(folder: Path) -> bool:
+    return any(os.path.isfile(folder / f) for f in ("globalgamemanagers", "data.unity3d", "mainData"))
+
+
+def _inside(path: Path) -> list[Path]:
+    """Klasörün kendisi oyunsa o; değilse bir alt klasördeki oyunlar."""
+    return [path] if _is_game(path) else [p for p in _folders(path)[:80] if _is_game(p)]
+
+
+def _programs() -> list[tuple[str, Path]]:
+    """Windows'un "Yüklü uygulamalar" listesi: ad ve klasör."""
+    programs = []
+    for root, software in ((_LM, "SOFTWARE"), (_LM, r"SOFTWARE\WOW6432Node"), (_CU, "Software")):
+        for i in _subkeys(root, rf"{software}\{_UNINSTALL}"):
+            key = rf"{software}\{_UNINSTALL}\{i}"
+            name = (_registry(root, key, "DisplayName") or "").strip()
+            place = (_registry(root, key, "InstallLocation") or "").strip().strip('"')
+            if not place:  # klasörünü yazmayan kurulum: simgesi oyunun exe'sidir
+                icon = re.match(r'"?([^"]+\.exe)', _registry(root, key, "DisplayIcon") or "", re.I)
+                place = str(Path(icon.group(1)).parent) if icon else ""
+            if name and place and not _NOT_GAMES.search(name):
+                programs.append((name, Path(place)))
+    return programs
+
+
+def other_games(drives: list[Path], known: list[Game]) -> list[Game]:
+    """Mağazasız kurulan oyunlar. Mağaza oyununun içindeki ya da onu kapsayan klasör yeni oyun sayılmaz."""
+    keys = [_key(g.path) for g in known]
+    libraries = [d / name for d in drives for name in _LIBRARIES]
+    broad = {_key(p) for p in libraries + [Path.home()]}
+    broad |= {_key(d / n) for d in drives for n in ("Program Files", "Program Files (x86)", "Users", "ProgramData")}
+    windows = _key(Path(os.environ.get("SystemRoot") or r"C:\Windows"))
+
+    def taken(path: Path) -> bool:
+        key = _key(path)
+        return key in broad or path.parent == path or any(
+            (key + os.sep).startswith(k + os.sep) or k.startswith(key + os.sep) for k in keys
+        ) or (key + os.sep).startswith(windows + os.sep) or locked(path)  # fmt: skip
+
+    games = []
+
+    def add(name: str, path: Path) -> None:
+        if not taken(path):
+            games.append(Game(name, path, "Diğer"))
+            keys.append(_key(path))
+
+    for name, path in _programs():
+        if path.is_absolute() and os.path.isdir(path) and not taken(path) and len(_inside(path)) == 1:
+            add(name, path)
+    itch = os.environ.get("APPDATA")
+    for library in libraries + ([Path(itch, "itch", "apps")] if itch else []):
+        for path in _folders(library):
+            if _key(path) in keys or _NOT_GAMES.search(path.name):
+                continue
+            found = _inside(path)
+            for game in [path] if len(found) == 1 and not taken(path) else found:
+                add(game.name, game)
+    return games
+
+
 def locked(path: Path) -> bool:
     """Windows'un korumalı mağaza klasörü mü? Oradaki dosyaları Windows kendisi korur; bu korumayı aşmayız."""
     return "windowsapps" in (part.lower() for part in Path(os.path.realpath(path)).parts)
@@ -241,7 +326,8 @@ def with_manual(games: list[Game], folders: list[Path]) -> list[Game]:
     return games
 
 
-def installed_games() -> list[Game]:
+def installed_games(others: bool = True) -> list[Game]:
+    """`others`: mağazasız kurulanlar da aransın mı? Yüzlerce klasöre bakar, yavaş diskte pencereyi bekletebilir."""
     steam = _registry(_CU, r"Software\Valve\Steam", "SteamPath")
     program_data, local_data = os.environ.get("ProgramData"), os.environ.get("LOCALAPPDATA")
     try:
@@ -266,4 +352,9 @@ def installed_games() -> list[Game]:
             continue
         for key, game in found:
             unique.setdefault(key, game)
+    if others:
+        try:
+            unique |= {_key(g.path): g for g in other_games(drives, list(unique.values()))}
+        except Exception:  # bozuk bir kayıt mağaza oyunlarını gizlemesin
+            pass
     return sorted(unique.values(), key=lambda g: g.name.lower())
